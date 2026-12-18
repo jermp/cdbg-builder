@@ -13,8 +13,15 @@ namespace {
 bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
     cmd_line_parser::parser parser(argc, argv);
     parser.add("filenames_list",
-               "Text file with one input path per line. The file at line i has color i.", "-i",
-               true);
+               "Text file with one input path per line. The file at line i has color i."
+               " Exactly one of -i / -a must be given.",
+               "-i", false);
+    parser.add("archive",
+               "Pangenome collection archive: a tar of PLAIN FASTAs jointly compressed with"
+               " zstd long-range matching (--long), with MANIFEST.txt as first member defining"
+               " the color order (the format of fulgor's scripts/zenodo-benchmark, e.g."
+               " SE-50K.tar.zst). Exactly one of -i / -a must be given.",
+               "-a", false);
     parser.add("out_basename",
                "Output basename. Produces <basename>.fa, <basename>.u2c, and "
                "<basename>.color_sets.",
@@ -56,7 +63,15 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
 
     if (!parser.parse()) return false;
 
-    cfg.filenames_list = parser.get<std::string>("filenames_list");
+    if (parser.parsed("filenames_list")) {
+        cfg.filenames_list = parser.get<std::string>("filenames_list");
+    }
+    if (parser.parsed("archive")) cfg.archive_filename = parser.get<std::string>("archive");
+    if (cfg.filenames_list.empty() == cfg.archive_filename.empty()) {
+        std::cerr << "error: exactly one of -i <filenames_list> / -a <archive.tar.zst> "
+                     "must be given\n";
+        return false;
+    }
     cfg.out_basename = parser.get<std::string>("out_basename");
     cfg.k = parser.get<uint32_t>("k");
     if (parser.parsed("num_threads")) cfg.num_threads = parser.get<uint32_t>("num_threads");

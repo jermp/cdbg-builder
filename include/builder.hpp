@@ -93,10 +93,18 @@ struct builder {
             m_cfg.max_ram_gb > 0 ? (uint64_t)(m_cfg.max_ram_gb * 1024.0 * 1024.0 * 1024.0) : 0,
             /*high_frac=*/0.80, /*low_frac=*/0.62);
 
-        // Read the filenames list: one input path per line, blanks skipped.
-        // File at line i is color i.
-        std::vector<std::string> files;
-        {
+        // Resolve the inputs. List mode (-i): one path per line, the file at
+        // line i is color i. Archive mode (-a): decode the archive's leading
+        // MANIFEST.txt -- the genome basenames in canonical order, the name
+        // at line i is color i -- which costs only the first few compressed
+        // KiB, so colors and num_colors are known before ingest starts.
+        bool const archive_mode = !m_cfg.archive_filename.empty();
+        std::vector<std::string> files;  // paths (list mode) or member names (archive mode)
+        if (archive_mode) {
+#ifdef CDBG_WITH_ZSTD
+            files = read_archive_manifest(m_cfg.archive_filename);
+#endif
+        } else {
             std::ifstream in(m_cfg.filenames_list);
             if (!in) {
                 throw std::runtime_error("cannot open filenames list: " + m_cfg.filenames_list);
@@ -161,25 +169,47 @@ struct builder {
             {
                 timer _("bucket-write");
                 std::atomic<uint64_t> done{0};
-
-                std::vector<uint64_t> file_sizes(files.size(), 0);
-                uint64_t total_bytes = 0;
-                for (uint64_t i = 0; i < files.size(); ++i) {
-                    std::error_code ec;
-                    auto sz = std::filesystem::file_size(files[i], ec);
-                    file_sizes[i] = ec ? 0 : (uint64_t)sz;
-                    total_bytes += file_sizes[i];
-                }
                 std::atomic<uint64_t> done_bytes{0};
-                std::unique_ptr<progress> prog =
-                    total_bytes > 0
-                        ? std::make_unique<progress>("bucket-write", done_bytes, total_bytes,
-                                                     /*render_bytes=*/true, &done,
-                                                     (uint64_t)files.size(), "files")
-                        : std::make_unique<progress>("bucket-write", done, (uint64_t)files.size());
-                ingest_bucketed(files, m_cfg.k, m_cfg.m, m_cfg.num_buckets, *writer,
-                                m_cfg.num_threads, &done, &file_sizes, &done_bytes);
-                prog->stop();
+
+                if (archive_mode) {
+#ifdef CDBG_WITH_ZSTD
+                    // Progress runs on COMPRESSED bytes consumed: the archive
+                    // is one stream, so its file size is the exact total.
+                    std::error_code ec;
+                    auto sz = std::filesystem::file_size(m_cfg.archive_filename, ec);
+                    uint64_t total_bytes = ec ? 0 : (uint64_t)sz;
+                    std::unique_ptr<progress> prog =
+                        total_bytes > 0
+                            ? std::make_unique<progress>("bucket-write", done_bytes, total_bytes,
+                                                         /*render_bytes=*/true, &done,
+                                                         (uint64_t)files.size(), "files")
+                            : std::make_unique<progress>("bucket-write", done,
+                                                         (uint64_t)files.size());
+                    ingest_archive_bucketed(m_cfg.archive_filename, m_cfg.k, m_cfg.m,
+                                            m_cfg.num_buckets, *writer, m_cfg.num_threads, files,
+                                            &done, &done_bytes);
+                    prog->stop();
+#endif
+                } else {
+                    std::vector<uint64_t> file_sizes(files.size(), 0);
+                    uint64_t total_bytes = 0;
+                    for (uint64_t i = 0; i < files.size(); ++i) {
+                        std::error_code ec;
+                        auto sz = std::filesystem::file_size(files[i], ec);
+                        file_sizes[i] = ec ? 0 : (uint64_t)sz;
+                        total_bytes += file_sizes[i];
+                    }
+                    std::unique_ptr<progress> prog =
+                        total_bytes > 0
+                            ? std::make_unique<progress>("bucket-write", done_bytes, total_bytes,
+                                                         /*render_bytes=*/true, &done,
+                                                         (uint64_t)files.size(), "files")
+                            : std::make_unique<progress>("bucket-write", done,
+                                                         (uint64_t)files.size());
+                    ingest_bucketed(files, m_cfg.k, m_cfg.m, m_cfg.num_buckets, *writer,
+                                    m_cfg.num_threads, &done, &file_sizes, &done_bytes);
+                    prog->stop();
+                }
             }
             // Snapshot before writer.close() frees the compactor
             // hashmaps -- their memory is part of the bucket-write peak.
@@ -548,9 +578,21 @@ private:
     static constexpr double STITCH_BUDGET_FRAC = 0.60;
 
     void validate_and_resolve_config() {
-        if (m_cfg.filenames_list.empty()) {
-            throw std::runtime_error("build_config::filenames_list is empty");
+        if (m_cfg.filenames_list.empty() and m_cfg.archive_filename.empty()) {
+            throw std::runtime_error(
+                "no input: set build_config::filenames_list or build_config::archive_filename");
         }
+        if (!m_cfg.filenames_list.empty() and !m_cfg.archive_filename.empty()) {
+            throw std::runtime_error(
+                "both filenames_list and archive_filename are set; choose one input mode");
+        }
+#ifndef CDBG_WITH_ZSTD
+        if (!m_cfg.archive_filename.empty()) {
+            throw std::runtime_error(
+                "archive input requires zstd support; rebuild with -DCDBG_WITH_ZSTD=ON "
+                "(needs libzstd)");
+        }
+#endif
         if (m_cfg.out_basename.empty()) {
             throw std::runtime_error("build_config::out_basename is empty");
         }

@@ -81,11 +81,35 @@ target_include_directories(lz4_static PUBLIC ${LZ4_DIR})
 # regardless of file size -- see that header for the rationale).
 find_package(ZLIB REQUIRED)
 
+# zstd (system): streaming decode of pangenome collection archives (-a: a
+# tar of plain FASTAs jointly compressed with zstd long-range matching; see
+# archive_reader.hpp). ON by default; disable only when libzstd is
+# unavailable -- the -a input mode then errors out at runtime.
+option(CDBG_WITH_ZSTD "Enable tar.zst pangenome archive input (-a); needs libzstd" ON)
+if (CDBG_WITH_ZSTD)
+    find_path(ZSTD_INCLUDE_DIR zstd.h)
+    find_library(ZSTD_LIBRARY zstd)
+    if (NOT ZSTD_INCLUDE_DIR OR NOT ZSTD_LIBRARY)
+        message(FATAL_ERROR
+                "libzstd not found (needed for the tar.zst archive input mode).\n"
+                "Install it (e.g. apt install libzstd-dev) or configure with "
+                "-DCDBG_WITH_ZSTD=OFF.")
+    endif ()
+    add_compile_definitions(CDBG_WITH_ZSTD)
+    include_directories(${ZSTD_INCLUDE_DIR})
+    message(STATUS "zstd: ${ZSTD_LIBRARY} (tar.zst archive input enabled)")
+else ()
+    message(STATUS "zstd: disabled (-DCDBG_WITH_ZSTD=OFF); -a archive input unavailable")
+endif ()
+
 find_package(Threads REQUIRED)
 
 add_executable(cdbg-build src/main.cpp
         include/stream.hpp)
 target_link_libraries(cdbg-build PRIVATE Threads::Threads lz4_static ZLIB::ZLIB)
+if (CDBG_WITH_ZSTD)
+    target_link_libraries(cdbg-build PRIVATE ${ZSTD_LIBRARY})
+endif ()
 
 # Per-phase correctness / scaling tests on synthetic data.
 option(CDGB_BUILD_TESTS "Build the per-phase test executables" ON)
@@ -117,3 +141,8 @@ target_link_libraries(cdbg_builder_headers INTERFACE
         lz4_static
         ZLIB::ZLIB
 )
+if (CDBG_WITH_ZSTD)
+    target_compile_definitions(cdbg_builder_headers INTERFACE CDBG_WITH_ZSTD)
+    target_include_directories(cdbg_builder_headers INTERFACE ${ZSTD_INCLUDE_DIR})
+    target_link_libraries(cdbg_builder_headers INTERFACE ${ZSTD_LIBRARY})
+endif ()

@@ -15,11 +15,16 @@
 
 #include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <iostream>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
+#include "phase1_bucket_write/archive_reader.hpp"
 #include "phase1_bucket_write/bucket_io.hpp"
 #include "kmer.hpp"
 #include "phase1_bucket_write/minimizer.hpp"
@@ -176,6 +181,74 @@ inline void ingest_file_bucketed(std::string const& path, uint32_t k, uint32_t m
     prof.n_files.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Ingest one genome handed over as an in-memory PLAIN FASTA buffer (an
+// archive member). Mirrors ingest_file_bucketed exactly, except that the
+// FASTA is parsed in place: no kseq, no per-record sequence copy. Line
+// breaks inside a sequence are skipped WITHOUT breaking the ACGT run (they
+// are formatting, not sequence), while any other non-ACGT byte (N, ...) and
+// a record boundary end the run -- the same run decomposition kseq + the
+// file path produces, so -i and -a yield identical super-k-mer streams.
+inline void ingest_buffer_bucketed(char const* s, size_t l, uint32_t k, uint32_t m,
+                                   uint32_t num_buckets, uint32_t color,
+                                   per_thread_bucket_buffers& sink) {
+    auto& prof = bucket_prof();
+    auto t_body = bucket_write_prof::clock::now();
+    std::vector<uint8_t> bases_buf(l);  // 2-bit scratch; runs are written at its front
+    uint8_t* buf = bases_buf.data();
+    uint64_t scan_ns = 0;
+    size_t pos = 0;
+    bool at_line_start = true;
+    while (pos < l) {
+        if (at_line_start and s[pos] == '>') {
+            // Record header: skip the whole line (it may contain ACGT letters
+            // in the description, which are not sequence).
+            while (pos < l and s[pos] != '\n') ++pos;
+            if (pos < l) ++pos;  // consume '\n'; still at line start
+            continue;
+        }
+        // Scan one ACGT run, decoding to 2-bit. '\n'/'\r' are skipped without
+        // ending the run unless the next line is a new record's header.
+        auto t_scan = bucket_write_prof::clock::now();
+        size_t run_len = 0;
+        while (pos < l) {
+            char const c = s[pos];
+            uint8_t const b = nuc_to_2bit(c);
+            if (b != 0xff) {
+                buf[run_len++] = b;
+                ++pos;
+                at_line_start = false;
+                continue;
+            }
+            if (c == '\n') {
+                ++pos;
+                at_line_start = true;
+                if (pos < l and s[pos] == '>') break;  // record boundary ends the run
+                continue;
+            }
+            if (c == '\r') {
+                ++pos;
+                continue;
+            }
+            break;  // genuine non-ACGT base (N, ...) ends the run
+        }
+        scan_ns += bucket_write_prof::since(t_scan);
+        if (run_len >= k) {
+            emit_super_kmers(buf, (uint32_t)run_len, k, m, color, num_buckets, sink);
+        }
+        // Skip separators (non-ACGT bases, blank lines) up to the next run or header.
+        while (pos < l) {
+            char const c = s[pos];
+            if (at_line_start and c == '>') break;
+            if (nuc_to_2bit(c) != 0xff) break;
+            at_line_start = (c == '\n');
+            ++pos;
+        }
+    }
+    prof.ns_loop_body.fetch_add(bucket_write_prof::since(t_body), std::memory_order_relaxed);
+    prof.ns_scan2bit.fetch_add(scan_ns, std::memory_order_relaxed);
+    prof.n_files.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace detail
 
 // Parallel driver. Spawns `num_threads` workers, each pulling files from a
@@ -213,5 +286,156 @@ inline void ingest_bucketed(std::vector<std::string> const& files, uint32_t k, u
     for (uint32_t t = 0; t < num_threads; ++t) workers.emplace_back(run);
     for (auto& w : workers) w.join();
 }
+
+#ifdef CDBG_WITH_ZSTD
+
+// Parallel driver for pangenome archive input (-a): ONE demuxer (the calling
+// thread) streams the tar.zst -- zstd decode + tar parse -- and hands whole
+// plain-FASTA members to `num_threads` ingest workers through a bounded
+// queue. Colors come from the manifest (member basename -> manifest index),
+// NOT from completion order, so worker scheduling cannot change the output.
+//
+// Why one decoder is enough: zstd inflates at ~1 GB/s on one core, several
+// times what the workers' scan+flush pipeline consumes; splitting the decode
+// would buy nothing and a single pass keeps the --long window (2 GiB) mapped
+// once. The queue is bounded in BYTES (not items) so RAM stays put when
+// members vary in size; a member larger than the whole budget is still
+// admitted when the queue is empty (forward progress), so the bound degrades
+// gracefully rather than deadlocking on human-scale genomes.
+//
+// `done` counts ingested members; `done_bytes` tracks COMPRESSED bytes
+// consumed, so the progress bar runs against the archive's file size.
+inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k, uint32_t m,
+                                    uint32_t num_buckets, bucket_writer& writer,
+                                    uint32_t num_threads,
+                                    std::vector<std::string> const& manifest,
+                                    std::atomic<uint64_t>* done = nullptr,
+                                    std::atomic<uint64_t>* done_bytes = nullptr) {
+    if (num_threads == 0) num_threads = 1;
+
+    std::unordered_map<std::string, uint32_t> color_of;
+    color_of.reserve(manifest.size());
+    for (uint32_t i = 0; i != (uint32_t)manifest.size(); ++i) {
+        if (!color_of.emplace(manifest[i], i).second) {
+            throw std::runtime_error("duplicate name in MANIFEST.txt: " + manifest[i]);
+        }
+    }
+
+    struct item {
+        uint32_t color;
+        std::vector<char> data;
+    };
+    std::mutex mu;
+    std::condition_variable cv_push, cv_pop;
+    std::deque<item> queue;
+    uint64_t queued_bytes = 0;
+    bool closed = false;
+    // In-flight decompressed bytes across queued members. Enough to keep all
+    // workers fed between demuxer wakeups without rebuilding a whole
+    // collection in RAM; counted against bucket-write's RAM share together
+    // with the decoder window (see builder.hpp).
+    uint64_t const queue_budget =
+        std::max<uint64_t>(256ull << 20, (uint64_t)num_threads * (32ull << 20));
+
+    std::vector<uint8_t> seen(manifest.size(), 0);
+
+    auto worker = [&]() {
+        per_thread_bucket_buffers bufs(writer);
+        for (;;) {
+            item it;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_pop.wait(lk, [&] { return !queue.empty() or closed; });
+                if (queue.empty()) break;  // closed and drained
+                it = std::move(queue.front());
+                queue.pop_front();
+                queued_bytes -= it.data.size();
+            }
+            cv_push.notify_one();
+            detail::ingest_buffer_bucketed(it.data.data(), it.data.size(), k, m, num_buckets,
+                                           it.color, bufs);
+            if (done) done->fetch_add(1, std::memory_order_relaxed);
+        }
+        bufs.flush_all();
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(num_threads);
+    for (uint32_t t = 0; t < num_threads; ++t) workers.emplace_back(worker);
+
+    auto close_queue_and_join = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            closed = true;
+        }
+        cv_pop.notify_all();
+        for (auto& w : workers) w.join();
+    };
+
+    auto& prof = bucket_prof();
+    try {
+        tar_zst_reader reader(archive_path);
+        std::string name;
+        std::vector<char> data;
+        for (;;) {
+            // Decode time lands in the seq_read profile slot: it is this
+            // mode's analog of "gzip streaming + parsing" in file mode.
+            auto t_read = bucket_write_prof::clock::now();
+            bool ok = reader.next_member(name, data);
+            prof.ns_seq_read.fetch_add(bucket_write_prof::since(t_read),
+                                       std::memory_order_relaxed);
+            if (done_bytes) {
+                done_bytes->store(reader.compressed_consumed(), std::memory_order_relaxed);
+            }
+            if (!ok) break;
+            // Strip any leading directories: manifest holds basenames.
+            size_t slash = name.find_last_of('/');
+            std::string base = (slash == std::string::npos) ? name : name.substr(slash + 1);
+            if (base == "MANIFEST.txt" or base == "SHA256SUMS.txt") continue;
+            auto hit = color_of.find(base);
+            if (hit == color_of.end()) {
+                std::cerr << "warning: archive member '" << name
+                          << "' is not in MANIFEST.txt; skipped\n";
+                continue;
+            }
+            if (seen[hit->second]) {
+                throw std::runtime_error("archive member '" + base +
+                                         "' appears more than once");
+            }
+            seen[hit->second] = 1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_push.wait(lk, [&] {
+                    return queue.empty() or queued_bytes + data.size() <= queue_budget;
+                });
+                queued_bytes += data.size();
+                queue.push_back(item{hit->second, std::move(data)});
+            }
+            cv_pop.notify_one();
+            data = {};
+        }
+    } catch (...) {
+        close_queue_and_join();
+        throw;
+    }
+    close_queue_and_join();
+
+    uint64_t missing = 0;
+    for (size_t i = 0; i != manifest.size(); ++i) {
+        if (!seen[i]) {
+            if (missing < 5) {
+                std::cerr << "error: genome '" << manifest[i]
+                          << "' is in MANIFEST.txt but missing from the archive\n";
+            }
+            ++missing;
+        }
+    }
+    if (missing) {
+        throw std::runtime_error(std::to_string(missing) +
+                                 " manifest genome(s) missing from the archive");
+    }
+}
+
+#endif  // CDBG_WITH_ZSTD
 
 }  // namespace cdbg
