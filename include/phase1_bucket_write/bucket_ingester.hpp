@@ -35,15 +35,46 @@ namespace cdbg {
 
 namespace detail {
 
-// Emit super-k-mers for a single ACGT-only run of length L (>= k).
-// `bases` holds 2-bit-encoded bases. Records are appended via `sink` to the
-// appropriate bucket files.
-inline void emit_super_kmers(uint8_t const* bases, uint32_t L, uint32_t k, uint32_t m,
-                             uint32_t color, uint32_t num_buckets,
-                             per_thread_bucket_buffers& sink)  //
+// Emit super-k-mers for a SUB-RANGE of an ACGT-only run: the k-mers
+// [lo_kmer, hi_kmer] of a run of length L (2-bit bases). This is the core
+// behind emit_super_kmers (full run: lo=0, hi=L-k, all four edge flags true)
+// and the splice primitive of the LZ-replay ingest: when a long zstd match
+// proves a region repeats an earlier one, the repeated interior's emissions
+// are copied from the emission log, and only the match EDGES are scanned --
+// with this function, cut at a super-k-mer boundary known from the log.
+//
+// A cut point is a boundary k-mer B shared by two consecutive super-k-mers
+// (the left one ends at B, the right one starts at B). At a cut the four
+// edge parameters carry what the scan cannot see across the cut, copied from
+// the log of the earlier occurrence (the minimizer windows deciding them lie
+// inside the match, so they are identical):
+//   left_is_acgt_begin  -- first emitted super gets SK_FLAG_IS_ACGT_BEGIN
+//                          (true only when lo_kmer is the true run begin)
+//   left_owns_first     -- does the first super OWN its first k-mer
+//                          (at a left cut: the source super's OWNS_FIRST)
+//   right_is_acgt_end   -- last emitted super gets SK_FLAG_IS_ACGT_END; also
+//                          enables the suffix-junction check of the last
+//                          k-mer (a true run end can still split there)
+//   right_owns_last     -- does the last super OWN its last k-mer
+//                          (at a right cut: the source super's OWNS_LAST)
+template <typename Sink>
+inline void emit_super_kmers_range(uint8_t const* bases, uint32_t L, uint32_t k, uint32_t m,
+                                   uint32_t color, uint32_t num_buckets, Sink& sink,
+                                   uint32_t lo_kmer, uint32_t hi_kmer, bool left_is_acgt_begin,
+                                   bool left_owns_first, bool right_is_acgt_end,
+                                   bool right_owns_last)  //
 {
     assert(L >= k);                // caller only emits runs with run_len >= k
     const uint32_t K = L - k + 1;  // number of k-mers; (k-1)-mers indexed by 0..K
+    assert(lo_kmer <= hi_kmer and hi_kmer < K);
+    (void)K;
+    // Work in the LOCAL frame of the range: P points at the first base of
+    // k-mer lo_kmer, and k-mer/junction indices below are relative to it.
+    // All minimizer windows read stay within the run: the rightmost
+    // (k-1)-mer touched is KL (only at a true run end), spanning bases
+    // [hi_kmer+1, hi_kmer+k-1] <= L-1.
+    uint8_t const* const P = bases + lo_kmer;
+    const uint32_t KL = hi_kmer - lo_kmer + 1;  // k-mers in range
 
     // Minimize over (k-1)-mers, NOT k-mers. A (k-1)-mer has (k-1)-m+1 = k-m m-mers, so the
     // window is W = k - m. This is what co-locates branches: every dBG edge
@@ -74,12 +105,32 @@ inline void emit_super_kmers(uint8_t const* bases, uint32_t L, uint32_t k, uint3
     // O(1)-space sliding-window minimizer: it owns the ntHash roll and re-scans
     // on expiry (no ring buffer, no modulo). init() covers (k-1)-mer 0's window.
     windowed_min mq;
-    if (!mq.init(bases, m, (int32_t)W)) return;  // run is ACGT-only, shouldn't happen
+    if (!mq.init(P, m, (int32_t)W)) return;  // run is ACGT-only, shouldn't happen
 
-    uint32_t run_a = 0;  // first (k-1)-mer index of the running minimizer block
+    uint32_t run_a;  // first (k-1)-mer index of the running minimizer block
     bool is_first_super = true;
-    bool cur_owns_first = true;        // first super's idx0 is the ACGT-begin (not a boundary)
-    uint64_t cur_min = mq.min_hash();  // minimizer of (k-1)-mer 0
+    bool cur_owns_first = left_owns_first;  // injected at a left cut; true at a run begin
+    uint64_t cur_min;
+    uint32_t jstart;
+    if (left_is_acgt_begin) {
+        // True run begin: junction 0 is k-mer 0's own prefix junction.
+        cur_min = mq.min_hash();  // minimizer of (k-1)-mer 0 (local frame)
+        run_a = 0;
+        jstart = 1;
+    } else {
+        // LEFT CUT: local junction 0 is the boundary junction itself -- the
+        // last junction of the PREVIOUS super's minimizer run (its comparison
+        // against the next run was decided by the source scan and injected as
+        // left_owns_first). Including it here would fake an immediate split
+        // and emit a spurious one-k-mer super. Start the walk at junction 1,
+        // the first junction of the first super's own run; its super spans
+        // k-mers from run_a - 1 = 0, the shared boundary k-mer, as in the
+        // source.
+        mq.advance();
+        cur_min = mq.min_hash();  // minimizer of (k-1)-mer 1 (local frame)
+        run_a = 1;
+        jstart = 2;
+    }
     uint32_t cur_bucket = bucket_of(cur_min);
 
     auto emit_super = [&](uint32_t first_kmer, uint32_t last_kmer, uint32_t bucket,
@@ -91,7 +142,7 @@ inline void emit_super_kmers(uint8_t const* bases, uint32_t L, uint32_t k, uint3
         if (is_run_end) flags |= SK_FLAG_IS_ACGT_END;
         if (owns_first) flags |= SK_FLAG_OWNS_FIRST;
         if (owns_last) flags |= SK_FLAG_OWNS_LAST;
-        sink.append(bucket, flags, color, bases + base_start, base_len);
+        sink.append(bucket, flags, color, P + base_start, base_len);
     };
 
     // Walk the (k-1)-mers j = 1..K. A maximal run [run_a..b] of equal-minimizer
@@ -108,14 +159,20 @@ inline void emit_super_kmers(uint8_t const* bases, uint32_t L, uint32_t k, uint3
     // colored in bucket(min(mA, mB)). At the split mA = cur_min, mB = new_min:
     // the ending super A owns its last X iff mA < mB; the starting super B owns
     // its first X iff mB < mA. (mA != mB at a split, so exactly one owns it.)
-    for (uint32_t j = 1; j <= K; ++j) {
+    // At a true run end the suffix junction of the LAST k-mer (local
+    // (k-1)-mer KL) can still split -- a trailing one-k-mer super whose
+    // prefix and suffix minimizers differ. At a RIGHT CUT that junction was
+    // already decided by the source scan (and injected as right_owns_last),
+    // so the walk stops at KL-1.
+    const uint32_t jmax = right_is_acgt_end ? KL : KL - 1;
+    for (uint32_t j = jstart; j <= jmax; ++j) {
         mq.advance();  // slide to (k-1)-mer j's window (rightmost m-mer j+k-m-1)
         uint64_t new_min = mq.min_hash();  // minimizer of (k-1)-mer j
         if (new_min != cur_min) {
             uint32_t first_kmer = (run_a == 0) ? 0 : run_a - 1;
             bool owns_last = (cur_min < new_min);
-            emit_super(first_kmer, j - 1, cur_bucket, is_first_super, /*is_run_end=*/false,
-                       cur_owns_first, owns_last);
+            emit_super(first_kmer, j - 1, cur_bucket, is_first_super and left_is_acgt_begin,
+                       /*is_run_end=*/false, cur_owns_first, owns_last);
             is_first_super = false;
             cur_owns_first = (new_min < cur_min);  // B owns its first X iff mB < mA
             cur_min = new_min;
@@ -124,11 +181,25 @@ inline void emit_super_kmers(uint8_t const* bases, uint32_t L, uint32_t k, uint3
         }
     }
     uint32_t first_kmer = (run_a == 0) ? 0 : run_a - 1;
-    // Run-end super: its last k-mer is the ACGT-end terminus (not a cross-bucket
-    // boundary), so it always owns it; its first k-mer ownership was decided at
-    // the preceding split (cur_owns_first).
-    emit_super(first_kmer, K - 1, cur_bucket, is_first_super, /*is_run_end=*/true, cur_owns_first,
-               /*owns_last=*/true);
+    // Final super: at a true run end its last k-mer is the ACGT-end terminus
+    // (always owned); at a right cut, ownership of the boundary k-mer was
+    // injected. Its first k-mer ownership was decided at the preceding split.
+    emit_super(first_kmer, KL - 1, cur_bucket, is_first_super and left_is_acgt_begin,
+               /*is_run_end=*/right_is_acgt_end, cur_owns_first,
+               /*owns_last=*/right_owns_last);
+}
+
+// Emit super-k-mers for a whole ACGT-only run of length L (>= k).
+// `bases` holds 2-bit-encoded bases. Records are appended via `sink` to the
+// appropriate bucket files.
+inline void emit_super_kmers(uint8_t const* bases, uint32_t L, uint32_t k, uint32_t m,
+                             uint32_t color, uint32_t num_buckets,
+                             per_thread_bucket_buffers& sink)  //
+{
+    emit_super_kmers_range(bases, L, k, m, color, num_buckets, sink, /*lo_kmer=*/0,
+                           /*hi_kmer=*/L - k, /*left_is_acgt_begin=*/true,
+                           /*left_owns_first=*/true, /*right_is_acgt_end=*/true,
+                           /*right_owns_last=*/true);
 }
 
 inline void ingest_file_bucketed(std::string const& path, uint32_t k, uint32_t m,
