@@ -895,16 +895,92 @@ inline void ext_run_rounds(Store& store, uint32_t k, uint32_t num_buckets, Sink&
         if (joined == 0 or round_no >= MAX_ROUNDS) {
             if (round_no >= MAX_ROUNDS)
                 std::cerr << "[ext-stitch] WARNING: round cap " << MAX_ROUNDS << " hit\n";
-            std::vector<stitchable_unitig> rem_batch;
-            size_t rem_bytes = 0;
+            // FINAL SWEEP. The random choice of which end a both-open tig
+            // presents makes the zero-join exit nondeterministic: the last few
+            // live mate pairs can all present non-matching ends in the same
+            // round, which reads as joined==0 and flushes what should be ONE
+            // maximal unitig as two -- num_unitigs then wobbles run to run
+            // (observed: +-2 on 4.7M unitigs). Before flushing, key BOTH open
+            // ends of every leftover tig in one sequential pairing pass
+            // (repeated to fixpoint, since a merge can enable the next join):
+            // every genuinely joinable pair meets here regardless of rng
+            // state, so the final count is deterministic and maximal. What
+            // survives is true residue only: cycles (a full cycle keys ITSELF
+            // on both ends -- skipped, flushed open exactly as before) and
+            // palindromic/orientation-incompatible ends. The pool is small by
+            // construction (it is what a whole round could not join), so the
+            // single-threaded pass is negligible next to the rounds above.
+            std::vector<ext_tig> pool;
             for (uint32_t b = 0; b < num_buckets; ++b) {
                 std::vector<ext_tig> rem = store.take_input_bucket(b);
-                for (auto& t : rem) {
-                    sink_unitig(t, rem_batch, rem_bytes);
-                    if (rem_bytes >= SINK_BATCH_BYTES) {
-                        flush_batch(rem_batch);
-                        rem_bytes = 0;
+                for (auto& t : rem) pool.push_back(std::move(t));
+            }
+            std::vector<stitchable_unitig> rem_batch;
+            size_t rem_bytes = 0;
+            uint64_t sweep_joined = 0;
+            for (;;) {
+                const uint64_t NP = pool.size();
+                ankerl::unordered_dense::map<kmer_int_t, ext_end, kmer_hasher> ends2;
+                ends2.reserve(2 * NP);
+                std::vector<uint8_t> consumed(NP, 0);
+                std::vector<ext_tig> merged_pool;
+                uint64_t pass_joined = 0;
+                for (uint64_t i = 0; i < NP; ++i) {
+                    for (uint8_t side : {SIDE_LEFT, SIDE_RIGHT}) {
+                        if (consumed[i]) break;
+                        uint8_t const open_bit =
+                            (side == SIDE_LEFT) ? UNITIG_OPEN_LEFT : UNITIG_OPEN_RIGHT;
+                        if (!(pool[i].open_flags & open_bit)) continue;
+                        bool fwd;
+                        kmer_int_t j = side_kmer_canonical(
+                            std::string_view(pool[i].seq.data(), pool[i].seq.size()), k, side, fwd);
+                        auto it = ends2.find(j);
+                        if (it == ends2.end()) {
+                            ends2.emplace(j, ext_end{i, j, side, fwd});
+                            continue;
+                        }
+                        // A cycle presents the same k-mer on both ends: never
+                        // self-join; it is flushed open below, as before.
+                        if (it->second.tig_idx == i) continue;
+                        if (consumed[it->second.tig_idx]) {  // stale waiter; replace
+                            it->second = ext_end{i, j, side, fwd};
+                            continue;
+                        }
+                        ext_end mine{i, j, side, fwd};
+                        if (!ext_pair_compatible(it->second, mine)) continue;  // palindromic
+                        ext_tig m =
+                            ext_join(pool[it->second.tig_idx], it->second.side, pool[i], side, k);
+                        consumed[it->second.tig_idx] = 1;
+                        consumed[i] = 1;
+                        ends2.erase(it);
+                        ++pass_joined;
+                        if (is_terminal(m)) {
+                            sink_unitig(m, rem_batch, rem_bytes);
+                            if (rem_bytes >= SINK_BATCH_BYTES) {
+                                flush_batch(rem_batch);
+                                rem_bytes = 0;
+                            }
+                        } else {
+                            merged_pool.push_back(std::move(m));  // keys next pass
+                        }
                     }
+                }
+                sweep_joined += pass_joined;
+                std::vector<ext_tig> next_pool;
+                next_pool.reserve(NP - 2 * pass_joined + merged_pool.size());
+                for (uint64_t i = 0; i < NP; ++i)
+                    if (!consumed[i]) next_pool.push_back(std::move(pool[i]));
+                for (auto& t : merged_pool) next_pool.push_back(std::move(t));
+                pool.swap(next_pool);
+                if (pass_joined == 0) break;
+            }
+            std::cout << "  [stitch] final sweep: joined=" << sweep_joined
+                      << ", residual open tigs flushed=" << pool.size() << "\n";
+            for (auto& t : pool) {
+                sink_unitig(t, rem_batch, rem_bytes);
+                if (rem_bytes >= SINK_BATCH_BYTES) {
+                    flush_batch(rem_batch);
+                    rem_bytes = 0;
                 }
             }
             flush_batch(rem_batch);
