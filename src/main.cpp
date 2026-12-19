@@ -64,8 +64,8 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
                "--no-replay", false, true);
     parser.add("replay_ram_gb",
                "Archive mode only: RAM cap in GiB for the LZ-replay emission log (default"
-               " 4.0). More RAM = deeper lookback = more replayed (the archives' zstd"
-               " window can reference 2 GiB back, ~10 GiB of log to cover fully).",
+               " 4.0, which already covers the full 2 GiB zstd reference window at ~1.8 B"
+               " of log per raw byte; lower it to trade replay coverage for RAM).",
                "--replay-ram", false);
     parser.add("verbose", "Verbose output.", "--verbose", false, true);
     parser.add("keep_tmp", "Do not delete -d <tmp_dir> on success (keeps scratch for debugging).",

@@ -46,56 +46,56 @@ namespace cdbg {
 
 namespace replay {
 
-// One logged super-k-mer. 24 bytes; ~1 entry per 7 bases of sequence.
+// One logged super-k-mer: 12 bytes, ~1 per 6.6 raw bytes of stream, i.e.
+// ~1.8 B of log per raw byte -- lean enough that the FULL 2 GiB zstd
+// --long=31 reference window fits in under 4 GiB of log. (A first version
+// stored 24-byte entries plus each super's packed dedup key; at ~5 B of log
+// per raw byte, a 4 GiB cap bought only 0.8 GiB of lookback and SE-50K
+// replayed just 32% of its k-mers, with the RSS blow-up tripping the -g
+// pressure watcher. Anchors are member-RELATIVE to halve the entry; a member
+// >= 4 GiB just stops logging there, breaking replay chains, never
+// correctness.)
 struct entry {
-    uint64_t anchor;    // raw stream offset of the super-k-mer's FIRST base
-    uint64_t key_off;   // offset of its packed dedup key in the blob's key pool
-    uint32_t bucket;    // bucket id (verbatim on replay)
-    uint16_t base_len;  // bases spanned (longer supers are simply not logged)
-    uint8_t flags;      // SK_FLAG_* (verbatim on replay; see header comment)
+    uint32_t anchor_rel;  // super's first base, as an offset into the member payload
+    uint32_t bucket;      // bucket id (verbatim on replay)
+    uint16_t base_len;    // bases spanned (longer supers are simply not logged)
+    uint8_t flags;        // SK_FLAG_* (verbatim on replay; see header comment)
 };
-static_assert(sizeof(entry) == 24, "entry packs to 24 bytes");
-
-// Byte length of the packed dedup key ([varint base_len][2-bit packed bases],
-// exactly as per_thread_bucket_buffers::append builds it) for a logged
-// base_len (<= 65535, so the varint is at most 3 bytes).
-inline uint32_t packed_key_len(uint32_t base_len) {
-    return (base_len < 0x80 ? 1u : base_len < 0x4000 ? 2u : 3u) + (base_len + 3) / 4;
-}
+static_assert(sizeof(entry) == 12, "entry packs to 12 bytes");
 
 // The emission log of one archive member, anchor-sorted by construction.
-// `keys` holds each entry's packed dedup key at entry.key_off: replay copies
-// those bytes instead of re-packing the bases, which is the expensive part
-// of emitting a super-k-mer (the minimizer scan being the other; replay
-// skips both).
 struct member_blob {
     uint64_t raw_begin = 0;  // member payload's raw stream range
     uint64_t raw_end = 0;
     std::vector<entry> entries;
-    std::vector<uint8_t> keys;  // concatenated packed keys, in entry order
+
+    // Absolute raw-stream anchor of a logged super-k-mer.
+    uint64_t anchor(entry const& e) const { return raw_begin + e.anchor_rel; }
 
     // RAM this log holds (capacity, not size: what the allocator really keeps).
-    uint64_t bytes() const {
-        return entries.capacity() * sizeof(entry) + keys.capacity();
-    }
+    uint64_t bytes() const { return entries.capacity() * sizeof(entry); }
 
-    // First index with anchor >= pos.
+    // First index with absolute anchor >= pos.
     size_t lower_bound(uint64_t pos) const {
-        return (size_t)(std::lower_bound(entries.begin(), entries.end(), pos,
-                                         [](entry const& e, uint64_t p) { return e.anchor < p; }) -
+        if (pos <= raw_begin) return 0;
+        uint64_t const rel = pos - raw_begin;
+        if (rel > UINT32_MAX) return entries.size();
+        return (size_t)(std::lower_bound(entries.begin(), entries.end(), (uint32_t)rel,
+                                         [](entry const& e, uint32_t p) {
+                                             return e.anchor_rel < p;
+                                         }) -
                         entries.begin());
     }
 };
 
 // Published blobs, keyed by raw range; lookup by any raw position. Retention
-// is a DIRECT BYTE CAP on the held logs (entries + key pools): when a publish
-// pushes the total over the cap, the blobs that are oldest in the raw stream
-// are dropped until it fits -- i.e. the cap buys as much lookback as it can
-// afford, and a match whose source fell behind it simply falls back to
-// scanning. The log density is ~5 B per raw byte of sequence (~1 super per
-// ~6.6 raw bytes: 24 B of entry + ~10 B of packed key), so e.g. a 4 GiB cap
-// gives ~0.8 GiB of raw-stream lookback. (zstd --long=31 can reference 2 GiB
-// back; covering ALL of it would need ~10 GiB of logs.)
+// is a DIRECT BYTE CAP on the held logs: when a publish pushes the total over
+// the cap, the blobs that are oldest in the raw stream are dropped until it
+// fits -- i.e. the cap buys as much lookback as it can afford, and a match
+// whose source fell behind it simply falls back to scanning. At ~1.8 B of
+// log per raw byte, the default 4 GiB cap covers the full 2 GiB that zstd
+// --long=31 can reference (~3.6 GiB of log), so with the default cap nothing
+// is ever evicted that a match could still point at.
 struct log_registry {
     explicit log_registry(uint64_t max_bytes) : m_cap(max_bytes) {}
 

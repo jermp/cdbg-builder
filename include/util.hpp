@@ -42,11 +42,11 @@ struct build_config {
     // re-scanning them (see replay_log.hpp). Identical output either way;
     // --no-replay turns it off (control / debugging).
     bool archive_replay = true;
-    // RAM cap for the replay emission-log registry (entries + packed keys).
-    // Directly bounds the replay RAM add-on; the cap buys ~cap/5 bytes of
-    // raw-stream lookback (zstd --long=31 can reference up to 2 GiB back,
-    // which would take ~10 GiB to cover fully). Sources older than the cap
-    // affords just fall back to scanning. CLI: --replay-ram <GiB>.
+    // RAM cap for the replay emission-log registry. Directly bounds the
+    // replay RAM add-on; at ~1.8 B of log per raw byte the default 4 GiB
+    // covers the full 2 GiB that zstd --long=31 can reference back (~3.6 GiB
+    // of log), so nothing a match can point at is ever evicted. Sources older
+    // than the cap affords fall back to scanning. CLI: --replay-ram <GiB>.
     uint64_t replay_ram_bytes = 4ull << 30;
     std::string out_basename;  // produces <basename>.fa and <basename>.colors
     uint32_t k = 31;
