@@ -111,6 +111,34 @@ if (CDBG_WITH_ZSTD)
     target_link_libraries(cdbg-build PRIVATE ${ZSTD_LIBRARY})
 endif ()
 
+# Vendored zstd DECOMPRESSOR (external/zstd-dec, from zstd v1.5.6, BSD) with
+# one patch: a per-sequence hook (zstd_seq_hook.h) that surfaces the LZ parse
+# (litLength, matchLength, offset) while decoding. The system libzstd cannot
+# expose this. Used by cdbg-archive-stats (and, later, by the LZ-replay
+# ingest). Built as a separate static lib; do NOT link it into a binary that
+# also links the system libzstd (duplicate symbols).
+add_library(zstd_dec_hooked STATIC
+        external/zstd-dec/common/debug.c
+        external/zstd-dec/common/entropy_common.c
+        external/zstd-dec/common/error_private.c
+        external/zstd-dec/common/fse_decompress.c
+        external/zstd-dec/common/xxhash.c
+        external/zstd-dec/common/zstd_common.c
+        external/zstd-dec/decompress/huf_decompress.c
+        external/zstd-dec/decompress/zstd_ddict.c
+        external/zstd-dec/decompress/zstd_decompress.c
+        external/zstd-dec/decompress/zstd_decompress_block.c
+)
+# Skip the x86-64 Huffman assembly: it needs enable_language(ASM) and buys
+# little for our use; the C path with BMI2 is close enough.
+target_compile_definitions(zstd_dec_hooked PRIVATE ZSTD_DISABLE_ASM)
+set_target_properties(zstd_dec_hooked PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# LZ-match coverage analyzer for pangenome archives (no zlib/lz4/zstd-system
+# dependencies; links only the hooked decoder).
+add_executable(cdbg-archive-stats src/archive_stats.cpp)
+target_link_libraries(cdbg-archive-stats PRIVATE zstd_dec_hooked)
+
 # Per-phase correctness / scaling tests on synthetic data.
 option(CDGB_BUILD_TESTS "Build the per-phase test executables" ON)
 if (CDGB_BUILD_TESTS)
