@@ -24,7 +24,8 @@
 namespace {
 
 struct stats {
-    uint64_t pos = 0;  // decompressed-stream position
+    uint64_t pos = 0;       // decompressed-stream position (sequence accounting)
+    uint64_t true_out = 0;  // block-accurate output total (on_blk)
     uint64_t num_seqs = 0;
     uint64_t lit_bytes = 0;
     uint64_t match_bytes = 0;
@@ -86,6 +87,19 @@ void on_seq(void* ctx, size_t lit, size_t match, size_t off) {
     s->pos += match;
 }
 
+// Block hook: realign to the block-accurate output position. Sequences alone
+// undercount (last-literals of each block, raw/RLE blocks); the skipped bytes
+// are literals, so they also break run contiguity.
+void on_blk(void* ctx, size_t decoded) {
+    auto* s = static_cast<stats*>(ctx);
+    s->true_out += decoded;
+    if (s->pos != s->true_out) {
+        s->lit_bytes += s->true_out - s->pos;
+        close_run(s);
+        s->pos = s->true_out;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -101,6 +115,7 @@ int main(int argc, char** argv) {
 
     stats s;
     g_zstd_seq_hook = &on_seq;
+    g_zstd_blk_hook = &on_blk;
     g_zstd_seq_hook_ctx = &s;
 
     ZSTD_DCtx* dctx = ZSTD_createDCtx();

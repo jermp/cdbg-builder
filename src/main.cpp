@@ -57,6 +57,16 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
                "Compactor dedup window in bytes before a disk frame (default 65536)."
                " Smaller -> larger B but weaker dedup / bigger bucket files.",
                "--spill", false);
+    parser.add("no_replay",
+               "Archive mode only: disable LZ-replay (reusing the zstd match structure to"
+               " skip re-scanning repeated regions). Output is identical either way; this"
+               " is a control/debugging switch.",
+               "--no-replay", false, true);
+    parser.add("replay_ram_gb",
+               "Archive mode only: RAM cap in GiB for the LZ-replay emission log (default"
+               " 4.0). More RAM = deeper lookback = more replayed (the archives' zstd"
+               " window can reference 2 GiB back, ~10 GiB of log to cover fully).",
+               "--replay-ram", false);
     parser.add("verbose", "Verbose output.", "--verbose", false, true);
     parser.add("keep_tmp", "Do not delete -d <tmp_dir> on success (keeps scratch for debugging).",
                "--keep-tmp", false, true);
@@ -83,6 +93,11 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
     if (parser.parsed("beta")) cfg.beta = parser.get<double>("beta");
     if (parser.parsed("flush_bases")) cfg.flush_bases = parser.get<uint64_t>("flush_bases");
     if (parser.parsed("spill_bytes")) cfg.spill_bytes = parser.get<uint64_t>("spill_bytes");
+    if (parser.parsed("no_replay")) cfg.archive_replay = !parser.get<bool>("no_replay");
+    if (parser.parsed("replay_ram_gb")) {
+        cfg.replay_ram_bytes =
+            (uint64_t)(parser.get<double>("replay_ram_gb") * 1024.0 * 1024.0 * 1024.0);
+    }
     if (parser.parsed("verbose")) cfg.verbose = parser.get<bool>("verbose");
     if (parser.parsed("keep_tmp")) cfg.keep_tmp = parser.get<bool>("keep_tmp");
     return true;

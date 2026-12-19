@@ -81,42 +81,27 @@ target_include_directories(lz4_static PUBLIC ${LZ4_DIR})
 # regardless of file size -- see that header for the rationale).
 find_package(ZLIB REQUIRED)
 
-# zstd (system): streaming decode of pangenome collection archives (-a: a
-# tar of plain FASTAs jointly compressed with zstd long-range matching; see
-# archive_reader.hpp). ON by default; disable only when libzstd is
-# unavailable -- the -a input mode then errors out at runtime.
-option(CDBG_WITH_ZSTD "Enable tar.zst pangenome archive input (-a); needs libzstd" ON)
+# zstd decompression for pangenome collection archives (-a: a tar of plain
+# FASTAs jointly compressed with zstd long-range matching; see
+# archive_reader.hpp). Uses the VENDORED hooked decoder below, never the
+# system libzstd: the LZ-replay ingest needs the per-sequence hook. ON by
+# default; the vendored sources are in-tree so nothing external is required.
+option(CDBG_WITH_ZSTD "Enable tar.zst pangenome archive input (-a)" ON)
 if (CDBG_WITH_ZSTD)
-    find_path(ZSTD_INCLUDE_DIR zstd.h)
-    find_library(ZSTD_LIBRARY zstd)
-    if (NOT ZSTD_INCLUDE_DIR OR NOT ZSTD_LIBRARY)
-        message(FATAL_ERROR
-                "libzstd not found (needed for the tar.zst archive input mode).\n"
-                "Install it (e.g. apt install libzstd-dev) or configure with "
-                "-DCDBG_WITH_ZSTD=OFF.")
-    endif ()
     add_compile_definitions(CDBG_WITH_ZSTD)
-    include_directories(${ZSTD_INCLUDE_DIR})
-    message(STATUS "zstd: ${ZSTD_LIBRARY} (tar.zst archive input enabled)")
+    message(STATUS "zstd: vendored hooked decoder (tar.zst archive input enabled)")
 else ()
     message(STATUS "zstd: disabled (-DCDBG_WITH_ZSTD=OFF); -a archive input unavailable")
 endif ()
 
 find_package(Threads REQUIRED)
 
-add_executable(cdbg-build src/main.cpp
-        include/stream.hpp)
-target_link_libraries(cdbg-build PRIVATE Threads::Threads lz4_static ZLIB::ZLIB)
-if (CDBG_WITH_ZSTD)
-    target_link_libraries(cdbg-build PRIVATE ${ZSTD_LIBRARY})
-endif ()
-
 # Vendored zstd DECOMPRESSOR (external/zstd-dec, from zstd v1.5.6, BSD) with
 # one patch: a per-sequence hook (zstd_seq_hook.h) that surfaces the LZ parse
-# (litLength, matchLength, offset) while decoding. The system libzstd cannot
-# expose this. Used by cdbg-archive-stats (and, later, by the LZ-replay
-# ingest). Built as a separate static lib; do NOT link it into a binary that
-# also links the system libzstd (duplicate symbols).
+# (litLength, matchLength, offset) while decoding -- the basis of the
+# LZ-replay ingest (archive_reader.hpp) and of cdbg-archive-stats. The system
+# libzstd cannot expose this. Built as a separate static lib; do NOT link it
+# into a binary that also links the system libzstd (duplicate symbols).
 add_library(zstd_dec_hooked STATIC
         external/zstd-dec/common/debug.c
         external/zstd-dec/common/entropy_common.c
@@ -134,10 +119,17 @@ add_library(zstd_dec_hooked STATIC
 target_compile_definitions(zstd_dec_hooked PRIVATE ZSTD_DISABLE_ASM)
 set_target_properties(zstd_dec_hooked PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# LZ-match coverage analyzer for pangenome archives (no zlib/lz4/zstd-system
-# dependencies; links only the hooked decoder).
+# LZ-match coverage analyzer for pangenome archives (no zlib/lz4 dependencies;
+# links only the hooked decoder).
 add_executable(cdbg-archive-stats src/archive_stats.cpp)
 target_link_libraries(cdbg-archive-stats PRIVATE zstd_dec_hooked)
+
+add_executable(cdbg-build src/main.cpp
+        include/stream.hpp)
+target_link_libraries(cdbg-build PRIVATE Threads::Threads lz4_static ZLIB::ZLIB)
+if (CDBG_WITH_ZSTD)
+    target_link_libraries(cdbg-build PRIVATE zstd_dec_hooked)
+endif ()
 
 # Per-phase correctness / scaling tests on synthetic data.
 option(CDGB_BUILD_TESTS "Build the per-phase test executables" ON)
@@ -171,6 +163,5 @@ target_link_libraries(cdbg_builder_headers INTERFACE
 )
 if (CDBG_WITH_ZSTD)
     target_compile_definitions(cdbg_builder_headers INTERFACE CDBG_WITH_ZSTD)
-    target_include_directories(cdbg_builder_headers INTERFACE ${ZSTD_INCLUDE_DIR})
-    target_link_libraries(cdbg_builder_headers INTERFACE ${ZSTD_LIBRARY})
+    target_link_libraries(cdbg_builder_headers INTERFACE zstd_dec_hooked)
 endif ()

@@ -37,6 +37,17 @@ struct build_config {
     // --long compressed, MANIFEST.txt first; see archive_reader.hpp).
     // Exactly one of filenames_list / archive_filename must be set.
     std::string archive_filename;
+    // LZ-replay for archive input: reuse the zstd match structure to copy the
+    // logged super-k-mer decomposition of repeated regions instead of
+    // re-scanning them (see replay_log.hpp). Identical output either way;
+    // --no-replay turns it off (control / debugging).
+    bool archive_replay = true;
+    // RAM cap for the replay emission-log registry (entries + packed keys).
+    // Directly bounds the replay RAM add-on; the cap buys ~cap/5 bytes of
+    // raw-stream lookback (zstd --long=31 can reference up to 2 GiB back,
+    // which would take ~10 GiB to cover fully). Sources older than the cap
+    // affords just fall back to scanning. CLI: --replay-ram <GiB>.
+    uint64_t replay_ram_bytes = 4ull << 30;
     std::string out_basename;  // produces <basename>.fa and <basename>.colors
     uint32_t k = 31;
     uint32_t num_threads = 1;

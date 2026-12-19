@@ -37,20 +37,38 @@
 
 #ifdef CDBG_WITH_ZSTD
 
-#include <zstd.h>
+// The VENDORED zstd decompressor (external/zstd-dec), not the system one: it
+// carries the one patch we need, a per-sequence hook that surfaces the LZ
+// parse (zstd_seq_hook.h), which is what makes LZ-replay possible. Never link
+// both into one binary.
+#include "external/zstd-dec/zstd.h"
+#include "external/zstd-dec/zstd_seq_hook.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace cdbg {
 
+// A merged LZ match run in RAW decompressed-stream coordinates: bytes
+// [tgt, tgt+len) are identical to bytes [src, src+len), src < tgt. zstd caps
+// one sequence's match at ~128 KiB, so consecutive zero-literal same-offset
+// sequences (one long repeat) are merged back into a single segment.
+struct match_seg {
+    uint64_t tgt;
+    uint64_t src;
+    uint64_t len;
+};
+
 struct tar_zst_reader {
-    explicit tar_zst_reader(std::string const& path) : m_path(path) {
+    explicit tar_zst_reader(std::string const& path, bool track_matches = false,
+                            uint64_t min_match_len = 1024)
+        : m_path(path), m_track(track_matches), m_min_match(min_match_len) {
         m_file = std::fopen(path.c_str(), "rb");
         if (!m_file) throw std::runtime_error("cannot open archive: " + path);
         if (std::fseek(m_file, 0, SEEK_END) == 0) {
@@ -76,9 +94,22 @@ struct tar_zst_reader {
         m_in_buf.resize(ZSTD_DStreamInSize());
         m_out_buf.resize(ZSTD_DStreamOutSize());
         m_in = {m_in_buf.data(), 0, 0};
+        if (m_track) {
+            // The hooks are process-global; the demuxer design guarantees one
+            // decoding tar_zst_reader at a time (single demuxer thread, the
+            // manifest pre-read uses its own short-lived reader sequentially).
+            g_zstd_seq_hook_ctx = this;
+            g_zstd_seq_hook = &tar_zst_reader::seq_hook_;
+            g_zstd_blk_hook = &tar_zst_reader::blk_hook_;
+        }
     }
 
     ~tar_zst_reader() {
+        if (m_track and g_zstd_seq_hook_ctx == this) {
+            g_zstd_seq_hook = nullptr;
+            g_zstd_blk_hook = nullptr;
+            g_zstd_seq_hook_ctx = nullptr;
+        }
         if (m_dctx) ZSTD_freeDCtx(m_dctx);
         if (m_file) std::fclose(m_file);
     }
@@ -131,7 +162,9 @@ struct tar_zst_reader {
                 case '0':
                 case '\0': {  // regular file
                     if (pax_has_size) size = pax_size;
+                    m_payload_begin = m_raw_delivered;  // raw offset of the first payload byte
                     read_member_data_(size, data);
+                    m_payload_end = m_payload_begin + size;
                     if (!pax_path.empty()) {
                         name = pax_path;
                     } else if (!longname.empty()) {
@@ -157,7 +190,82 @@ struct tar_zst_reader {
     uint64_t compressed_consumed() const { return m_compressed_read - (m_in.size - m_in.pos); }
     uint64_t compressed_total() const { return m_compressed_total; }
 
+    // Raw stream range of the LAST member returned by next_member.
+    uint64_t payload_raw_begin() const { return m_payload_begin; }
+    uint64_t payload_raw_end() const { return m_payload_end; }
+
+    // Move into `out` the recorded match segments intersecting raw range
+    // [begin, end), clipped to it; drop segments fully before `begin`
+    // (members are extracted in stream order). A segment reaching past `end`
+    // contributes its clipped prefix and is kept for later members; the
+    // still-open merged run contributes likewise. Call once per member,
+    // right after next_member, with its payload range.
+    void take_segments(uint64_t begin, uint64_t end, std::vector<match_seg>& out) {
+        out.clear();
+        if (!m_track) return;
+        while (!m_segs.empty()) {
+            match_seg const& s = m_segs.front();
+            if (s.tgt + s.len <= begin) {
+                m_segs.pop_front();
+                continue;
+            }
+            if (s.tgt >= end) break;
+            uint64_t lo = std::max(s.tgt, begin);
+            uint64_t hi = std::min(s.tgt + s.len, end);
+            out.push_back(match_seg{lo, s.src + (lo - s.tgt), hi - lo});
+            if (s.tgt + s.len > end) break;  // keep the tail for the next member
+            m_segs.pop_front();
+        }
+        // The open (still growing) run: contribute its overlap, keep it open.
+        if (m_run_len >= m_min_match and m_run_tgt < end and m_run_tgt + m_run_len > begin) {
+            uint64_t lo = std::max(m_run_tgt, begin);
+            uint64_t hi = std::min(m_run_tgt + m_run_len, end);
+            out.push_back(match_seg{lo, m_run_src + (lo - m_run_tgt), hi - lo});
+        }
+    }
+
 private:
+    // zstd per-sequence hook: runs on the demuxer thread, inside
+    // ZSTD_decompressStream, in output order. Merges zero-literal
+    // same-offset chains into match runs and records runs >= m_min_match.
+    static void seq_hook_(void* ctx, size_t lit, size_t match, size_t off) {
+        auto* self = static_cast<tar_zst_reader*>(ctx);
+        if (lit != 0) self->close_run_();
+        self->m_raw_gen += lit;
+        if (match == 0) return;
+        if (self->m_run_len != 0 and (uint64_t)off == self->m_run_off) {
+            self->m_run_len += match;
+        } else {
+            self->close_run_();
+            self->m_run_tgt = self->m_raw_gen;
+            self->m_run_src = self->m_raw_gen - off;
+            self->m_run_off = off;
+            self->m_run_len = match;
+        }
+        self->m_raw_gen += match;
+    }
+
+    // zstd block hook: fires once per decoded block (or raw-block part) with
+    // the bytes it produced. Sequence lengths alone UNDERCOUNT the output --
+    // every block may end in "last literals" no sequence covers, and raw/RLE
+    // blocks have no sequences at all -- so m_raw_gen drifts behind the true
+    // stream position without this realignment. (Found the hard way: the
+    // drift shifted every match segment and replay emitted super-k-mers at
+    // wrong positions.) Skipped bytes are literals, so they break run
+    // adjacency: close any open run when realigning.
+    static void blk_hook_(void* ctx, size_t decoded) {
+        auto* self = static_cast<tar_zst_reader*>(ctx);
+        self->m_true_out += decoded;
+        if (self->m_raw_gen != self->m_true_out) {
+            self->close_run_();
+            self->m_raw_gen = self->m_true_out;
+        }
+    }
+
+    void close_run_() {
+        if (m_run_len >= m_min_match) m_segs.push_back(match_seg{m_run_tgt, m_run_src, m_run_len});
+        m_run_len = 0;
+    }
     static constexpr size_t TAR_BLOCK = 512;
 
     std::runtime_error malformed_(std::string const& what) const {
@@ -174,6 +282,7 @@ private:
                 size_t take = std::min(n - filled, m_out_filled - m_out_read);
                 std::memcpy(out + filled, m_out_buf.data() + m_out_read, take);
                 m_out_read += take;
+                m_raw_delivered += take;
                 filled += take;
                 continue;
             }
@@ -293,15 +402,27 @@ private:
     }
 
     std::string m_path;
+    bool m_track = false;
+    uint64_t m_min_match = 1024;
     std::FILE* m_file = nullptr;
     ZSTD_DCtx* m_dctx = nullptr;
     std::vector<char> m_in_buf;
     std::vector<char> m_out_buf;
     ZSTD_inBuffer m_in{nullptr, 0, 0};
-    size_t m_out_filled = 0;  // valid bytes in m_out_buf
-    size_t m_out_read = 0;    // consumed bytes in m_out_buf
+    size_t m_out_filled = 0;       // valid bytes in m_out_buf
+    size_t m_out_read = 0;         // consumed bytes in m_out_buf
     uint64_t m_compressed_read = 0;
     uint64_t m_compressed_total = 0;
+    uint64_t m_raw_delivered = 0;  // raw bytes handed to the tar parser
+    uint64_t m_payload_begin = 0;  // last member's payload raw range
+    uint64_t m_payload_end = 0;
+    // Match tracking (hook side). m_raw_gen counts raw bytes GENERATED by the
+    // decoder; it runs ahead of m_raw_delivered by at most one out-buffer,
+    // and both index the same raw stream.
+    uint64_t m_raw_gen = 0;
+    uint64_t m_true_out = 0;  // block-accurate output total (blk_hook_)
+    uint64_t m_run_tgt = 0, m_run_src = 0, m_run_off = 0, m_run_len = 0;
+    std::deque<match_seg> m_segs;
 };
 
 // Decode just the archive's first member, which the format requires to be

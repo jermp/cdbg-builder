@@ -187,7 +187,8 @@ struct builder {
                                                          (uint64_t)files.size());
                     ingest_archive_bucketed(m_cfg.archive_filename, m_cfg.k, m_cfg.m,
                                             m_cfg.num_buckets, *writer, m_cfg.num_threads, files,
-                                            &done, &done_bytes);
+                                            &done, &done_bytes, m_cfg.archive_replay,
+                                            m_cfg.replay_ram_bytes);
                     prog->stop();
 #endif
                 } else {

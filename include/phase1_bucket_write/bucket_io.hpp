@@ -638,6 +638,27 @@ struct per_thread_bucket_buffers {
         }
     }
 
+    // Append a record whose dedup key ([varint len][2-bit packed bases]) is
+    // ALREADY BUILT -- the LZ-replay fast path: a replayed super-k-mer is
+    // byte-identical to its logged source, so its key bytes are copied from
+    // the emission log instead of re-packing (and the pack loop is the single
+    // most expensive part of append; see the callgrind note in
+    // bucket_ingester.hpp). `key` must hold exactly key_len bytes encoding a
+    // super-k-mer of base_len bases.
+    void append_packed(uint32_t b, uint8_t flags, uint32_t color, uint8_t const* key,
+                       uint32_t key_len, uint32_t base_len) {
+        auto& kbuf = keys[b];
+        uint32_t off = (uint32_t)kbuf.size();
+        kbuf.insert(kbuf.end(), key, key + key_len);
+        uint64_t h = bucket_compactor::hash_bases(kbuf.data() + off, key_len);
+        recs[b].push_back({h, color, off, key_len, (uint8_t)(flags & 0xfu)});
+        bases[b] += base_len;
+        if (bases[b] >= sink->flush_bases()) {
+            sink->flush(b, recs[b], kbuf);
+            bases[b] = 0;
+        }
+    }
+
     void flush_all() {
         for (uint32_t b = 0; b < (uint32_t)recs.size(); ++b) {
             if (!recs[b].empty()) sink->flush(b, recs[b], keys[b]);

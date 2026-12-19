@@ -68,6 +68,7 @@
 #include "zstd_decompress_internal.h"   /* ZSTD_DCtx */
 #include "zstd_ddict.h"  /* ZSTD_DDictDictContent */
 #include "zstd_decompress_block.h"   /* ZSTD_decompressBlock_internal */
+#include "../zstd_seq_hook.h"  /* cdbg-builder patch: block-accurate position hook */
 
 #if defined(ZSTD_LEGACY_SUPPORT) && (ZSTD_LEGACY_SUPPORT>=1)
 #  include "../legacy/zstd_legacy.h"
@@ -1028,6 +1029,9 @@ static size_t ZSTD_decompressFrame(ZSTD_DCtx* dctx,
         }
         FORWARD_IF_ERROR(decodedSize, "Block decompression failure");
         DEBUGLOG(5, "Decompressed block of dSize = %u", (unsigned)decodedSize);
+        /* cdbg-builder patch: block-accurate output accounting (see
+         * zstd_seq_hook.h); same patch as in ZSTD_decompressContinue. */
+        if (g_zstd_blk_hook) g_zstd_blk_hook(g_zstd_seq_hook_ctx, decodedSize);
         if (dctx->validateChecksum) {
             XXH64_update(&dctx->xxhState, op, decodedSize);
         }
@@ -1364,6 +1368,10 @@ size_t ZSTD_decompressContinue(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, c
             FORWARD_IF_ERROR(rSize, "");
             RETURN_ERROR_IF(rSize > dctx->fParams.blockSizeMax, corruption_detected, "Decompressed Block Size Exceeds Maximum");
             DEBUGLOG(5, "ZSTD_decompressContinue: decoded size from block : %u", (unsigned)rSize);
+            /* cdbg-builder patch: block-accurate output accounting (covers the
+             * last-literals of compressed blocks and raw/RLE blocks, which the
+             * per-sequence hook cannot see). */
+            if (g_zstd_blk_hook) g_zstd_blk_hook(g_zstd_seq_hook_ctx, rSize);
             dctx->decodedSize += rSize;
             if (dctx->validateChecksum) XXH64_update(&dctx->xxhState, dst, rSize);
             dctx->previousDstEnd = (char*)dst + rSize;

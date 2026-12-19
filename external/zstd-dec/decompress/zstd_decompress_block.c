@@ -30,6 +30,7 @@
 
 /* cdbg-builder patch: hook storage (set by the tool/demuxer before decoding). */
 ZSTD_seqHookFn g_zstd_seq_hook = NULL;
+ZSTD_blkHookFn g_zstd_blk_hook = NULL;
 void* g_zstd_seq_hook_ctx = NULL;
 
 /*_*******************************************************

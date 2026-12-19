@@ -28,6 +28,7 @@
 #include "phase1_bucket_write/bucket_io.hpp"
 #include "kmer.hpp"
 #include "phase1_bucket_write/minimizer.hpp"
+#include "phase1_bucket_write/replay_log.hpp"
 #include "phase1_bucket_write/seq_reader.hpp"
 #include "phase1_bucket_write/super_kmer.hpp"
 
@@ -320,6 +321,377 @@ inline void ingest_buffer_bucketed(char const* s, size_t l, uint32_t k, uint32_t
     prof.n_files.fetch_add(1, std::memory_order_relaxed);
 }
 
+#ifdef CDBG_WITH_ZSTD
+
+// ---- LZ-replay member ingest ------------------------------------------------
+//
+// The archive's zstd LZ parse proves byte-identity: a match says bytes
+// [tgt, tgt+len) of the decompressed tar stream equal bytes [src, src+len),
+// src < tgt. On pangenome archives >80% of all bytes sit in matches >= 1 KiB
+// (measured with cdbg-archive-stats), so instead of re-running the
+// ntHash/minimizer scan over a repeated region, we COPY the logged emissions
+// of its earlier occurrence (same boundaries, buckets and flags, new color)
+// and scan only the gaps between replayed groups. Correctness rests on
+// locality: every decision inside a replayed group -- where supers split,
+// which bucket, who owns the boundary k-mer -- is a function of bases that
+// lie inside the group's own span, hence inside the match, hence
+// byte-identical to the source (see replay_log.hpp for the exact argument).
+// The splice into the scanned gaps uses emit_super_kmers_range, whose edge
+// parameters carry the complementary ownership bits.
+
+// One maximal stretch of run bases that is contiguous in the member buffer
+// (no newline inside). Maps base indices of the current ACGT run to buffer
+// offsets, hence to raw-stream offsets (raw = member payload begin + buffer
+// offset) -- the coordinate space zstd matches live in.
+struct base_piece {
+    uint64_t base_start;  // index of its first base within the run
+    uint64_t buf_start;   // offset of that base in the member buffer
+    uint64_t len;         // bases
+};
+
+// Sink wrapper that tees every emission into the member's emission log
+// (anchor = raw-stream offset of the super-k-mer's first base) on its way to
+// the bucket buffers. A run's emissions come in anchor order, so the blob
+// stays sorted and the piece cursor only moves forward.
+struct logging_sink {
+    per_thread_bucket_buffers& out;
+    replay::member_blob& blob;
+
+    logging_sink(per_thread_bucket_buffers& o, replay::member_blob& b) : out(o), blob(b) {}
+
+    void reset_run(uint8_t const* run_bases, std::vector<base_piece> const* run_pieces,
+                   uint64_t member_raw_begin) {
+        m_bases = run_bases;
+        m_pieces = run_pieces;
+        m_raw_begin = member_raw_begin;
+        m_cursor = 0;
+    }
+
+    // Scanned-path emission: pack the dedup key ONCE into the blob's key pool
+    // (it is needed there anyway, for later replays of this region), then
+    // hand the packed bytes to the bucket buffers -- the kbuf copy is a
+    // ~10-byte memcpy instead of a second pack loop.
+    void append(uint32_t bucket, uint8_t flags, uint32_t color, uint8_t const* ptr, uint32_t len) {
+        if (len > UINT16_MAX) {       // unloggable (entry packs len in 16 bits);
+            out.append(bucket, flags, color, ptr, len);  // replay chains break across it
+            return;
+        }
+        uint64_t const koff = blob.keys.size();
+        varint_write(len, blob.keys);
+        pack_2bit(ptr, len, blob.keys);
+        uint32_t const klen = (uint32_t)(blob.keys.size() - koff);
+        out.append_packed(bucket, flags, color, blob.keys.data() + koff, klen, len);
+        log_entry_(bucket, flags, ptr, len, koff);
+    }
+
+    // Replay-path emission: the key bytes come straight from the source log
+    // (byte-identical bases => identical packed key); nothing is packed or
+    // scanned. `key` must not alias this blob's own pool (the commit loop
+    // stages it in a scratch buffer, because self-matches DO replay from the
+    // pool being appended to).
+    void append_prepacked(uint32_t bucket, uint8_t flags, uint32_t color, uint8_t const* ptr,
+                          uint32_t len, uint8_t const* key, uint32_t klen) {
+        out.append_packed(bucket, flags, color, key, klen, len);
+        uint64_t const koff = blob.keys.size();
+        blob.keys.insert(blob.keys.end(), key, key + klen);
+        log_entry_(bucket, flags, ptr, len, koff);
+    }
+
+private:
+    void log_entry_(uint32_t bucket, uint8_t flags, uint8_t const* ptr, uint32_t len,
+                    uint64_t koff) {
+        uint64_t const b = (uint64_t)(ptr - m_bases);
+        auto const& ps = *m_pieces;
+        while (m_cursor + 1 < ps.size() and ps[m_cursor + 1].base_start <= b) ++m_cursor;
+        uint64_t const raw = m_raw_begin + ps[m_cursor].buf_start + (b - ps[m_cursor].base_start);
+        blob.entries.push_back(replay::entry{raw, koff, bucket, (uint16_t)len, flags});
+    }
+
+    uint8_t const* m_bases = nullptr;
+    std::vector<base_piece> const* m_pieces = nullptr;
+    uint64_t m_raw_begin = 0;
+    size_t m_cursor = 0;  // monotone piece cursor
+};
+
+// Process one ACGT run (2-bit bases, length L >= k) with replay: walk the
+// member's match segments that overlap the run, splice in groups of logged
+// entries copied from their byte-identical source, and scan the gaps.
+inline void replay_run(uint8_t const* bases, uint32_t L, uint32_t k, uint32_t m,
+                       uint32_t num_buckets, uint32_t color, logging_sink& sink,
+                       std::vector<base_piece> const& pieces, uint64_t member_raw_begin,
+                       uint64_t member_raw_end, std::vector<match_seg> const& segs,
+                       size_t& seg_lo, replay::log_registry& registry,
+                       replay::member_blob const& own_blob, replay::counters& ctr) {
+    // Raw bytes kept away from each match edge. Correctness only needs the
+    // replayed entries' spans inside the TRUE match (every deciding window is
+    // within those spans); the margin absorbs the one byte of BEGIN/END
+    // lookaround and keeps us clear of any off-by-one at the match edges.
+    constexpr uint64_t TRIM = 256;
+    // Entries per group below which splicing isn't worth it: each group costs
+    // two splice edges on the neighboring gap scans.
+#ifdef CDBG_REPLAY_MIN_GROUP
+    constexpr uint32_t MIN_GROUP = CDBG_REPLAY_MIN_GROUP;
+#else
+    constexpr uint32_t MIN_GROUP = 4;
+#endif
+
+    // Line-table lookups ride a SHARED CURSOR instead of binary searching:
+    // all queries of one run move (nearly) monotonically forward -- segments
+    // come in target order, entries in anchor order, and the only backward
+    // steps are the k-1-base overlap between consecutive supers -- so the
+    // cursor amortizes to O(1) steps per query. (Binary searches here cost
+    // more than the minimizer scan replay saves; measured on se-50.)
+    // pieces[] is sorted by base_start and buf_start SIMULTANEOUSLY, so one
+    // cursor serves both coordinate directions.
+    size_t cur = 0;
+    // base index -> raw offset (b must be a valid base index of this run).
+    auto raw_of_base = [&](uint64_t b) -> uint64_t {
+        while (cur + 1 < pieces.size() and pieces[cur + 1].base_start <= b) ++cur;
+        while (cur > 0 and pieces[cur].base_start > b) --cur;
+        return member_raw_begin + pieces[cur].buf_start + (b - pieces[cur].base_start);
+    };
+    // raw offset -> base index; false when the raw position is not a base of
+    // this run (newline, outside). The guard that catches any structural
+    // mismatch between source and target.
+    auto base_of_raw = [&](uint64_t r, uint64_t& out_b) -> bool {
+        if (r < member_raw_begin) return false;
+        uint64_t const buf = r - member_raw_begin;
+        if (buf < pieces.front().buf_start) return false;
+        while (cur + 1 < pieces.size() and pieces[cur + 1].buf_start <= buf) ++cur;
+        while (cur > 0 and pieces[cur].buf_start > buf) --cur;
+        if (buf < pieces[cur].buf_start or buf >= pieces[cur].buf_start + pieces[cur].len) {
+            return false;
+        }
+        out_b = pieces[cur].base_start + (buf - pieces[cur].buf_start);
+        return true;
+    };
+
+    base_piece const& pf = pieces.front();
+    base_piece const& pl = pieces.back();
+    uint64_t const run_raw_lo = member_raw_begin + pf.buf_start;
+    uint64_t const run_raw_hi = member_raw_begin + pl.buf_start + pl.len;
+    // Drop member segments fully behind this run (runs come in buffer order).
+    while (seg_lo < segs.size() and segs[seg_lo].tgt + segs[seg_lo].len <= run_raw_lo) ++seg_lo;
+
+    uint32_t pos_kmer = 0;      // boundary k-mer where the next gap starts
+    bool at_run_begin = true;   // the next gap's left edge is the true run begin
+    bool left_owns = true;      // injected left_owns_first of the next gap
+    bool done = false;          // a group ended the run (ACGT_END replayed)
+
+    auto scan_gap = [&](uint32_t hi_kmer, bool right_end, bool right_owns) {
+        emit_super_kmers_range(bases, L, k, m, color, num_buckets, sink, pos_kmer, hi_kmer,
+                               at_run_begin, left_owns, right_end, right_owns);
+        ctr.kmers_scanned += hi_kmer - pos_kmer + 1;
+    };
+
+    std::vector<replay::entry> grp;    // scratch: the group being committed
+    std::vector<uint8_t> kscratch;     // scratch: one staged packed key
+
+    for (size_t si = seg_lo; !done and si < segs.size() and segs[si].tgt < run_raw_hi; ++si) {
+        match_seg const& sg = segs[si];
+        if (sg.len <= 2 * TRIM) continue;
+        uint64_t twin_lo = sg.tgt + TRIM;
+        uint64_t twin_hi = sg.tgt + sg.len - TRIM;
+        if (twin_lo < run_raw_lo) twin_lo = run_raw_lo;
+        if (twin_hi > run_raw_hi) twin_hi = run_raw_hi;
+        if (twin_lo >= twin_hi) continue;
+        uint64_t const delta = sg.tgt - sg.src;  // src < tgt always
+
+        // Resolve the source emission log: our own in-progress blob for
+        // self-matches, else the registry. The registry is probed at three
+        // points of the source window -- its start can fall in a tar-header
+        // gap between members while most of the window sits in one.
+        std::shared_ptr<replay::member_blob> held;
+        replay::member_blob const* src = nullptr;
+        if (sg.src >= member_raw_begin and sg.src < member_raw_end) {
+            src = &own_blob;
+        } else {
+            for (uint64_t probe : {twin_lo - delta, (twin_lo + twin_hi) / 2 - delta,
+                                   twin_hi - 1 - delta}) {
+                held = registry.lookup(probe);
+                if (held) break;
+            }
+            if (!held) {
+                ++ctr.segments_no_blob;
+                continue;
+            }
+            src = held.get();
+        }
+        ++ctr.segments;
+
+        size_t i = src->lower_bound(twin_lo - delta);
+        while (!done and i < src->entries.size()) {
+            replay::entry const e0 = src->entries[i];
+            if (e0.anchor + delta >= twin_hi) break;
+
+            // ---- try to START a group at entry i ----
+            uint64_t b0 = 0;
+            bool const begin0 = (e0.flags & SK_FLAG_IS_ACGT_BEGIN) != 0;
+            bool ok = base_of_raw(e0.anchor + delta, b0);
+            if (ok) {
+                ok = (b0 + e0.base_len <= (uint64_t)L) and
+                     (begin0 ? (b0 == 0 and pos_kmer == 0 and at_run_begin)
+                             : (b0 >= (uint64_t)pos_kmer + 1));
+            }
+            if (ok) ok = raw_of_base(b0 + e0.base_len - 1) + 1 <= twin_hi;
+            if (ok and (e0.flags & SK_FLAG_IS_ACGT_END)) ok = (b0 + e0.base_len == L);
+            if (ok) {
+                ok = e0.key_off + replay::packed_key_len(e0.base_len) <= src->keys.size();
+            }
+            if (!ok) {
+                ++ctr.entries_rejected;
+                ++i;
+                continue;
+            }
+
+            // ---- EXTEND the chain: next.first = prev.first + prev.len - k ----
+            size_t j = i + 1;
+            uint64_t last_b = b0;
+            uint32_t last_len = e0.base_len;
+            bool grp_terminal = (e0.flags & SK_FLAG_IS_ACGT_END) != 0;
+            while (!grp_terminal and j < src->entries.size()) {
+                replay::entry const e = src->entries[j];
+                if (e.anchor + delta >= twin_hi) break;
+                uint64_t const need = last_b + last_len - k;
+                uint64_t bm = 0;
+                if (!base_of_raw(e.anchor + delta, bm) or bm != need) break;
+                if (need + e.base_len > (uint64_t)L) break;
+                if (raw_of_base(need + e.base_len - 1) + 1 > twin_hi) break;
+                if (e.flags & SK_FLAG_IS_ACGT_BEGIN) break;  // run begin mid-chain: never valid
+                if ((e.flags & SK_FLAG_IS_ACGT_END) and need + e.base_len != L) break;
+                if (e.key_off + replay::packed_key_len(e.base_len) > src->keys.size()) break;
+                last_b = need;
+                last_len = e.base_len;
+                grp_terminal = (e.flags & SK_FLAG_IS_ACGT_END) != 0;
+                ++j;
+            }
+            uint32_t const n_entries = (uint32_t)(j - i);
+            if (n_entries < MIN_GROUP) {
+                i = j;
+                continue;
+            }
+
+            // ---- COMMIT: gap scan up to the splice, then copy the group ----
+            // Copy first: the source may BE our own blob, whose entries
+            // vector grows (and may reallocate) as the sink logs the commit.
+            grp.assign(src->entries.begin() + i, src->entries.begin() + j);
+            uint32_t const cut1 = (uint32_t)b0;  // group's first k-mer index
+            if (!(begin0 and cut1 == 0)) {
+                scan_gap(cut1, /*right_end=*/false,
+                         /*right_owns=*/(e0.flags & SK_FLAG_OWNS_FIRST) == 0);
+            }
+            uint64_t bb = b0;
+            for (auto const& e : grp) {
+                // Stage the source key in the scratch: on a self-match the
+                // source pool IS the pool the sink appends to, and the append
+                // can reallocate it. Offsets stay valid, pointers do not, so
+                // re-fetch data() every iteration.
+                uint32_t const klen = replay::packed_key_len(e.base_len);
+                kscratch.assign(src->keys.data() + e.key_off,
+                                src->keys.data() + e.key_off + klen);
+                sink.append_prepacked(e.bucket, e.flags, color, bases + bb, e.base_len,
+                                      kscratch.data(), klen);
+                bb += e.base_len - k;
+            }
+            uint32_t const cut2 = (uint32_t)(last_b + last_len - k);  // group's last k-mer
+            ctr.entries_replayed += n_entries;
+            ++ctr.groups_replayed;
+            ctr.kmers_replayed += cut2 - cut1 + 1;
+            pos_kmer = cut2;
+            at_run_begin = false;
+            left_owns = (grp.back().flags & SK_FLAG_OWNS_LAST) == 0;
+            done = grp_terminal;
+            i = j;
+        }
+    }
+    if (!done) scan_gap(L - k, /*right_end=*/true, /*right_owns=*/true);
+}
+
+// Replay-aware counterpart of ingest_buffer_bucketed: identical FASTA
+// parsing, but each ACGT run additionally records its base<->buffer-offset
+// line table (base_piece) and is emitted through replay_run, which copies
+// logged emissions over the member's match segments and scans the rest. ALL
+// emissions are teed into `blob` so this member can serve as a source later.
+inline void ingest_member_replay(char const* s, size_t l, uint64_t raw_begin, uint32_t k,
+                                 uint32_t m, uint32_t num_buckets, uint32_t color,
+                                 per_thread_bucket_buffers& bufs,
+                                 std::vector<match_seg> const& segs,
+                                 replay::log_registry& registry, replay::member_blob& blob,
+                                 replay::counters& ctr) {
+    auto& prof = bucket_prof();
+    auto t_body = bucket_write_prof::clock::now();
+    std::vector<uint8_t> bases_buf(l);  // 2-bit scratch; runs are written at its front
+    uint8_t* buf = bases_buf.data();
+    std::vector<base_piece> pieces;
+    logging_sink sink(bufs, blob);
+    uint64_t scan_ns = 0;
+    size_t pos = 0;
+    size_t seg_lo = 0;
+    bool at_line_start = true;
+    while (pos < l) {
+        if (at_line_start and s[pos] == '>') {
+            while (pos < l and s[pos] != '\n') ++pos;
+            if (pos < l) ++pos;
+            continue;
+        }
+        auto t_scan = bucket_write_prof::clock::now();
+        size_t run_len = 0;
+        pieces.clear();
+        bool piece_open = false;
+        auto close_piece = [&]() {
+            if (piece_open) {
+                pieces.back().len = run_len - pieces.back().base_start;
+                piece_open = false;
+            }
+        };
+        while (pos < l) {
+            char const c = s[pos];
+            uint8_t const b = nuc_to_2bit(c);
+            if (b != 0xff) {
+                if (!piece_open) {
+                    pieces.push_back(base_piece{(uint64_t)run_len, (uint64_t)pos, 0});
+                    piece_open = true;
+                }
+                buf[run_len++] = b;
+                ++pos;
+                at_line_start = false;
+                continue;
+            }
+            close_piece();
+            if (c == '\n') {
+                ++pos;
+                at_line_start = true;
+                if (pos < l and s[pos] == '>') break;  // record boundary ends the run
+                continue;
+            }
+            if (c == '\r') {
+                ++pos;
+                continue;
+            }
+            break;  // genuine non-ACGT base (N, ...) ends the run
+        }
+        close_piece();
+        scan_ns += bucket_write_prof::since(t_scan);
+        if (run_len >= k) {
+            sink.reset_run(buf, &pieces, raw_begin);
+            replay_run(buf, (uint32_t)run_len, k, m, num_buckets, color, sink, pieces, raw_begin,
+                       raw_begin + l, segs, seg_lo, registry, blob, ctr);
+        }
+        while (pos < l) {
+            char const c = s[pos];
+            if (at_line_start and c == '>') break;
+            if (nuc_to_2bit(c) != 0xff) break;
+            at_line_start = (c == '\n');
+            ++pos;
+        }
+    }
+    prof.ns_loop_body.fetch_add(bucket_write_prof::since(t_body), std::memory_order_relaxed);
+    prof.ns_scan2bit.fetch_add(scan_ns, std::memory_order_relaxed);
+    prof.n_files.fetch_add(1, std::memory_order_relaxed);
+}
+
+#endif  // CDBG_WITH_ZSTD
+
 }  // namespace detail
 
 // Parallel driver. Spawns `num_threads` workers, each pulling files from a
@@ -395,12 +767,22 @@ inline void ingest_bucketed(std::vector<std::string> const& files, uint32_t k, u
 //
 // `done` counts ingested members; `done_bytes` tracks COMPRESSED bytes
 // consumed, so the progress bar runs against the archive's file size.
+//
+// With `replay` (the default), the demuxer also collects the zstd LZ parse
+// (merged match runs >= 1 KiB, see archive_reader.hpp) and attaches each
+// member's match segments to its queue item; workers then go through
+// ingest_member_replay, which copies the logged emissions of byte-identical
+// earlier regions instead of re-scanning them. `replay_ram_bytes` caps the
+// RAM the emission-log registry may hold (see replay_log.hpp for the
+// cap -> lookback trade). Output is IDENTICAL with replay on or off.
 inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k, uint32_t m,
                                     uint32_t num_buckets, bucket_writer& writer,
                                     uint32_t num_threads,
                                     std::vector<std::string> const& manifest,
                                     std::atomic<uint64_t>* done = nullptr,
-                                    std::atomic<uint64_t>* done_bytes = nullptr) {
+                                    std::atomic<uint64_t>* done_bytes = nullptr,
+                                    bool replay = true,
+                                    uint64_t replay_ram_bytes = 4ull << 30) {
     if (num_threads == 0) num_threads = 1;
 
     std::unordered_map<std::string, uint32_t> color_of;
@@ -414,6 +796,8 @@ inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k,
     struct item {
         uint32_t color;
         std::vector<char> data;
+        uint64_t raw_begin = 0;          // payload's raw-stream offset (replay)
+        std::vector<match_seg> segs;     // match segments over the payload (replay)
     };
     std::mutex mu;
     std::condition_variable cv_push, cv_pop;
@@ -429,8 +813,14 @@ inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k,
 
     std::vector<uint8_t> seen(manifest.size(), 0);
 
+    replay::log_registry registry(replay_ram_bytes);
+    replay::counters ctr_total;
+    std::mutex ctr_mu;
+    std::atomic<uint64_t> max_held{0};  // high-water mark of registry RAM
+
     auto worker = [&]() {
         per_thread_bucket_buffers bufs(writer);
+        replay::counters ctr;
         for (;;) {
             item it;
             {
@@ -442,11 +832,32 @@ inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k,
                 queued_bytes -= it.data.size();
             }
             cv_push.notify_one();
-            detail::ingest_buffer_bucketed(it.data.data(), it.data.size(), k, m, num_buckets,
-                                           it.color, bufs);
+            if (replay) {
+                auto blob = std::make_shared<replay::member_blob>();
+                blob->raw_begin = it.raw_begin;
+                blob->raw_end = it.raw_begin + it.data.size();
+                detail::ingest_member_replay(it.data.data(), it.data.size(), it.raw_begin, k, m,
+                                             num_buckets, it.color, bufs, it.segs, registry,
+                                             *blob, ctr);
+                // Give back the growth slack before the blob is retained.
+                blob->entries.shrink_to_fit();
+                blob->keys.shrink_to_fit();
+                registry.publish(std::move(blob), 0);
+                uint64_t const held = registry.held_bytes();
+                uint64_t prev = max_held.load(std::memory_order_relaxed);
+                while (held > prev and
+                       !max_held.compare_exchange_weak(prev, held, std::memory_order_relaxed)) {}
+            } else {
+                detail::ingest_buffer_bucketed(it.data.data(), it.data.size(), k, m, num_buckets,
+                                               it.color, bufs);
+            }
             if (done) done->fetch_add(1, std::memory_order_relaxed);
         }
         bufs.flush_all();
+        {
+            std::lock_guard<std::mutex> lk(ctr_mu);
+            ctr_total.add(ctr);
+        }
     };
 
     std::vector<std::thread> workers;
@@ -464,9 +875,10 @@ inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k,
 
     auto& prof = bucket_prof();
     try {
-        tar_zst_reader reader(archive_path);
+        tar_zst_reader reader(archive_path, /*track_matches=*/replay);
         std::string name;
         std::vector<char> data;
+        std::vector<match_seg> segs;
         for (;;) {
             // Decode time lands in the seq_read profile slot: it is this
             // mode's analog of "gzip streaming + parsing" in file mode.
@@ -493,22 +905,41 @@ inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k,
                                          "' appears more than once");
             }
             seen[hit->second] = 1;
+            uint64_t const raw_begin = reader.payload_raw_begin();
+            if (replay) {
+                reader.take_segments(raw_begin, reader.payload_raw_end(), segs);
+            }
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv_push.wait(lk, [&] {
                     return queue.empty() or queued_bytes + data.size() <= queue_budget;
                 });
                 queued_bytes += data.size();
-                queue.push_back(item{hit->second, std::move(data)});
+                queue.push_back(item{hit->second, std::move(data), raw_begin, std::move(segs)});
             }
             cv_pop.notify_one();
             data = {};
+            segs = {};
         }
     } catch (...) {
         close_queue_and_join();
         throw;
     }
     close_queue_and_join();
+
+    if (replay) {
+        uint64_t const total_kmers = ctr_total.kmers_replayed + ctr_total.kmers_scanned;
+        double const pct =
+            total_kmers ? 100.0 * (double)ctr_total.kmers_replayed / (double)total_kmers : 0.0;
+        std::cout << "  [replay] k-mers: replayed " << ctr_total.kmers_replayed << " / scanned "
+                  << ctr_total.kmers_scanned << " (" << pct << "% replayed), supers replayed "
+                  << ctr_total.entries_replayed << " in " << ctr_total.groups_replayed
+                  << " groups, segments used " << ctr_total.segments << " (no source log: "
+                  << ctr_total.segments_no_blob << ", entries rejected by guards: "
+                  << ctr_total.entries_rejected << "), log RAM peak "
+                  << (double)max_held.load() / (1ull << 30) << " GiB (cap "
+                  << (double)replay_ram_bytes / (1ull << 30) << ")" << std::endl;
+    }
 
     uint64_t missing = 0;
     for (size_t i = 0; i != manifest.size(); ++i) {
