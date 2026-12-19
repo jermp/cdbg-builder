@@ -46,22 +46,33 @@ namespace cdbg {
 
 namespace replay {
 
-// One logged super-k-mer: 12 bytes, ~1 per 6.6 raw bytes of stream, i.e.
-// ~1.8 B of log per raw byte -- lean enough that the FULL 2 GiB zstd
-// --long=31 reference window fits in under 4 GiB of log. (A first version
-// stored 24-byte entries plus each super's packed dedup key; at ~5 B of log
-// per raw byte, a 4 GiB cap bought only 0.8 GiB of lookback and SE-50K
-// replayed just 32% of its k-mers, with the RSS blow-up tripping the -g
-// pressure watcher. Anchors are member-RELATIVE to halve the entry; a member
-// >= 4 GiB just stops logging there, breaking replay chains, never
-// correctness.)
+// One logged super-k-mer: 19 bytes (packed), ~1 per 6.6 raw bytes of stream,
+// i.e. ~2.9 B of log per raw byte -- the FULL 2 GiB zstd --long=31 reference
+// window fits in under 6 GiB of log (the default cap). key_hash is the
+// wyhash of the super's dedup key, recorded so a replayed occurrence can be
+// emitted as a DITTO -- colors-plus-reference, no packing/hashing/base reads
+// (see per_thread_bucket_buffers::append_ditto). It propagates verbatim
+// through replay chains: identical bases means identical key means identical
+// hash, and the chain's root was a real scan that wrote the full record to
+// the same (verbatim-copied) bucket, so every ditto resolves there.
+// (History: 24-byte entries + a packed-key pool cost ~5 B/raw -- a 4 GiB cap
+// bought only 0.8 GiB of lookback, 32% replay on SE-50K; 12-byte entries
+// fixed the lookback but replay still re-packed/re-hashed/re-deduped every
+// super, which is most of the cost scanning pays -- 656 s vs the 633 s
+// scan baseline. Dittos are the colored analogue of GGCAT3's lz-copyback
+// skip, which is only legal uncolored.) Anchors are member-RELATIVE; a
+// member >= 4 GiB stops logging there, breaking replay chains, never
+// correctness.
+#pragma pack(push, 1)
 struct entry {
+    uint64_t key_hash;    // wyhash of [varint len][packed bases] (ditto reference)
     uint32_t anchor_rel;  // super's first base, as an offset into the member payload
     uint32_t bucket;      // bucket id (verbatim on replay)
     uint16_t base_len;    // bases spanned (longer supers are simply not logged)
     uint8_t flags;        // SK_FLAG_* (verbatim on replay; see header comment)
 };
-static_assert(sizeof(entry) == 12, "entry packs to 12 bytes");
+#pragma pack(pop)
+static_assert(sizeof(entry) == 19, "entry packs to 19 bytes");
 
 // The emission log of one archive member, anchor-sorted by construction.
 struct member_blob {
@@ -92,9 +103,9 @@ struct member_blob {
 // is a DIRECT BYTE CAP on the held logs: when a publish pushes the total over
 // the cap, the blobs that are oldest in the raw stream are dropped until it
 // fits -- i.e. the cap buys as much lookback as it can afford, and a match
-// whose source fell behind it simply falls back to scanning. At ~1.8 B of
-// log per raw byte, the default 4 GiB cap covers the full 2 GiB that zstd
-// --long=31 can reference (~3.6 GiB of log), so with the default cap nothing
+// whose source fell behind it simply falls back to scanning. At ~2.9 B of
+// log per raw byte, the default 6 GiB cap covers the full 2 GiB that zstd
+// --long=31 can reference (~5.8 GiB of log), so with the default cap nothing
 // is ever evicted that a match could still point at.
 struct log_registry {
     explicit log_registry(uint64_t max_bytes) : m_cap(max_bytes) {}

@@ -27,6 +27,18 @@
 //
 // Bases are packed 4 per byte, lowest 2 bits = first base of the run. Records
 // are concatenated in the file with no padding between them.
+//
+// DITTO records (LZ-replay archive ingest only). A replayed super-k-mer is
+// byte-identical to an earlier occurrence whose FULL record already lives in
+// the same bucket, so it is stored without its bases: a record whose
+// length_with_flags has length 0 (impossible for a real super, len >= k)
+// carries, in place of the packed bases, the 8-byte wyhash of the referenced
+// dedup key ([varint len][packed bases] -- bucket_compactor::hash_bases).
+// The bucket walker resolves each ditto to the full record with that key
+// hash in the same bucket and processes it as if the bases were stored
+// (hash collisions between distinct keys are detected by byte compare and
+// abort the build rather than mis-coloring; see load_bucket). Files written
+// without replay contain no dittos and parse exactly as before.
 
 #include <cstdint>
 #include <cstring>
@@ -116,10 +128,29 @@ inline void write_super_kmer_packed(uint8_t flags, uint32_t const* colors, uint3
     out.insert(out.end(), packed, packed + (base_len + 3) / 4);
 }
 
+// Serialize a DITTO record: the colors/flags of a replayed super-k-mer plus
+// the 8-byte key hash of the full record it references (see header comment).
+inline void write_ditto_record(uint8_t flags, uint32_t const* colors, uint32_t num_colors,
+                               uint8_t const* hash8, std::vector<uint8_t>& out) {
+    varint_write(num_colors, out);
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < num_colors; ++i) {
+        uint32_t c = colors[i];
+        varint_write((uint64_t)(c - prev), out);
+        prev = c;
+    }
+    varint_write((uint64_t)(flags & 0xfu), out);  // length 0 marks a ditto
+    out.insert(out.end(), hash8, hash8 + 8);
+}
+
 // Returns the byte length consumed; sets out_flags, out_colors and copies
-// bases into out_bases. Returns 0 on malformed/EOF.
+// bases into out_bases. Returns 0 on malformed/EOF. A DITTO record comes
+// back with out_bases EMPTY and out_key_hash set (full records leave
+// out_key_hash untouched); callers that can never see dittos (no replay)
+// may pass nullptr.
 inline size_t read_super_kmer(uint8_t const* buf, size_t buf_len, uint8_t& out_flags,
-                              std::vector<uint32_t>& out_colors, std::vector<uint8_t>& out_bases) {
+                              std::vector<uint32_t>& out_colors, std::vector<uint8_t>& out_bases,
+                              uint64_t* out_key_hash = nullptr) {
     if (buf_len < 1) return 0;
     size_t p = 0;
     uint64_t num_colors = varint_read(buf, buf_len, p);
@@ -136,6 +167,14 @@ inline size_t read_super_kmer(uint8_t const* buf, size_t buf_len, uint8_t& out_f
     uint64_t lenflags = varint_read(buf, buf_len, p);
     uint64_t len = lenflags >> 4;
     out_flags = (uint8_t)(lenflags & 0xfu);
+    if (len == 0) {  // ditto record: 8-byte key hash in place of bases
+        if (p + 8 > buf_len) return 0;
+        uint64_t h = 0;
+        std::memcpy(&h, buf + p, 8);
+        if (out_key_hash) *out_key_hash = h;
+        out_bases.clear();
+        return p + 8;
+    }
     size_t base_bytes = (size_t)((len + 3) / 4);
     if (p + base_bytes > buf_len) return 0;
     unpack_2bit(buf + p, (size_t)len, out_bases);

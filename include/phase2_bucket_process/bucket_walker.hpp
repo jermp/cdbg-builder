@@ -163,19 +163,128 @@ using bucket_kmer_map = ankerl::unordered_dense::map<kmer_int_t, bucket_kmer_inf
 // Each record's color list is interned into `record_sets` once; the per
 // k-mer storage is just the rsid (or short list of rsids), not the colors
 // themselves. See the kmer_entry comment for the memory rationale.
+//
+// With `may_have_dittos` (bucket files written by the LZ-replay archive
+// ingest), the stream can also hold DITTO records: colors-plus-key-hash
+// references to a full record of the SAME bucket (see super_kmer.hpp). A
+// first raw pass indexes every full record's key hash and accumulates the
+// ditto colors/flags per hash; each key's dittos are then FOLDED into the
+// first full record with that key -- union of colors, AND of flags, which is
+// exactly how the phase-1 compactor merges occurrences -- so the k-mer pass
+// sees the records a replay-free build would have produced (one per key with
+// the union color list), with no extra k-mer rolls. Distinct keys sharing a
+// hash are detected by byte compare and abort the bucket loudly -- replay
+// can mis-color only by failing, never silently (p ~ records^2 / 2^64).
 inline void load_bucket(std::string const& path, uint32_t k, bucket_kmer_map& out,
-                        compact_color_set_dict& record_sets) {
+                        compact_color_set_dict& record_sets, bool may_have_dittos) {
     bucket_reader reader(path);
     uint8_t flags = 0;
     std::vector<uint32_t> colors;
     std::vector<uint8_t> bases;
+
+    // Per key hash: the first full record's packed bases (collision check) and
+    // the accumulated ditto colors/flags awaiting the fold.
+    struct key_slot {
+        uint8_t const* packed = nullptr;  // first full record with this key
+        uint32_t len = 0;
+        std::vector<uint32_t> ditto_colors;  // accumulated, unsorted
+        uint8_t ditto_flags = 0x0f;          // AND over ditto occurrences
+        bool folded = false;
+    };
+    ankerl::unordered_dense::map<uint64_t, key_slot> slots;
+    std::vector<uint64_t> full_rec_hash;  // key hash per FULL record, in file order
+    bool have_dittos = false;
+    if (may_have_dittos) {
+        uint8_t const* buf = reader.data();
+        size_t const n = reader.size();
+        std::vector<uint8_t> keybuf;  // scratch: [varint len][packed bases]
+        size_t p = 0;
+        while (p < n) {
+            uint64_t num_colors = varint_read(buf, n, p);
+            uint32_t prev = 0;
+            size_t const colors_pos = p;
+            for (uint64_t i = 0; i < num_colors; ++i) prev += (uint32_t)varint_read(buf, n, p);
+            uint64_t lenflags = varint_read(buf, n, p);
+            uint64_t len = lenflags >> 4;
+            if (len == 0) {  // ditto: 8-byte key hash in place of bases
+                uint64_t h = 0;
+                std::memcpy(&h, buf + p, 8);
+                p += 8;
+                have_dittos = true;
+                key_slot& s = slots[h];
+                s.ditto_flags &= (uint8_t)(lenflags & 0xfu);
+                size_t cp = colors_pos;
+                uint32_t c = 0;
+                for (uint64_t i = 0; i < num_colors; ++i) {
+                    c += (uint32_t)varint_read(buf, n, cp);
+                    s.ditto_colors.push_back(c);
+                }
+                continue;
+            }
+            size_t const base_bytes = (size_t)((len + 3) / 4);
+            if (p + base_bytes > n) throw std::runtime_error("truncated record in " + path);
+            keybuf.clear();
+            varint_write(len, keybuf);
+            keybuf.insert(keybuf.end(), buf + p, buf + p + base_bytes);
+            uint64_t const h = bucket_compactor::hash_bases(keybuf.data(), (uint32_t)keybuf.size());
+            full_rec_hash.push_back(h);
+            key_slot& s = slots[h];
+            if (s.packed == nullptr) {
+                s.packed = buf + p;
+                s.len = (uint32_t)len;
+            } else if (s.len != (uint32_t)len or
+                       std::memcmp(s.packed, buf + p, base_bytes) != 0) {
+                throw std::runtime_error(
+                    "key-hash collision between distinct super-k-mers in " + path +
+                    "; rerun without --replay (astronomically rare, not a data error)");
+            }
+            p += base_bytes;
+        }
+        if (have_dittos) {
+            for (auto const& kv : slots) {
+                if (!kv.second.ditto_colors.empty() and kv.second.packed == nullptr) {
+                    throw std::runtime_error("ditto record without its full record in " + path);
+                }
+            }
+        } else {
+            slots.clear();  // no dittos: plain stream, no folding needed
+            full_rec_hash.clear();
+            full_rec_hash.shrink_to_fit();
+        }
+    }
+
     // Accumulate the profiling counts locally and publish them to the shared
     // process_prof() atomics ONCE at the end of the bucket -- a per-record
     // fetch_add on a global atomic would be 32-thread cache-line contention
     // across hundreds of millions of records.
     uint64_t loaded_records = 0, loaded_kmers = 0;
-    while (reader.next(flags, colors, bases)) {
+    uint64_t key_hash = 0;
+    uint64_t full_idx = 0;
+    std::vector<uint32_t> union_scratch;
+    while (reader.next(flags, colors, bases, &key_hash)) {
+        if (bases.empty()) continue;  // ditto: already folded into its full record
         ++loaded_records;
+        if (have_dittos) {
+            // Fold this key's accumulated ditto colors/flags into its FIRST
+            // full record (later spill-duplicates of the same key merge via
+            // the walker's usual multi-rsid path). Pass 1 computed this
+            // record's key hash; full records stream in the same order.
+            auto it = slots.find(full_rec_hash[full_idx++]);
+            if (it != slots.end() and !it->second.folded and
+                !it->second.ditto_colors.empty() and it->second.packed != nullptr) {
+                key_slot& s = it->second;
+                s.folded = true;
+                std::sort(s.ditto_colors.begin(), s.ditto_colors.end());
+                s.ditto_colors.erase(std::unique(s.ditto_colors.begin(), s.ditto_colors.end()),
+                                     s.ditto_colors.end());
+                union_scratch.clear();
+                std::set_union(colors.begin(), colors.end(), s.ditto_colors.begin(),
+                               s.ditto_colors.end(), std::back_inserter(union_scratch));
+                colors = union_scratch;
+                flags &= s.ditto_flags;
+                std::vector<uint32_t>().swap(s.ditto_colors);
+            }
+        }
         if (bases.size() < k) continue;
         loaded_kmers += bases.size() - (k - 1);
 
@@ -337,7 +446,8 @@ inline bool walk_step(kmer_int_t can, bool rc, bool forward, uint32_t k, bucket_
 
 inline void process_bucket(std::string const& path, uint32_t k, uint64_t num_colors,
                            std::vector<stitchable_unitig>& out_local,
-                           compact_color_set_dict& out_local_dict) {
+                           compact_color_set_dict& out_local_dict,
+                           bool may_have_dittos = false) {
     auto& prof = process_prof();
     bucket_kmer_map kmer_info;
     {
@@ -354,7 +464,7 @@ inline void process_bucket(std::string const& path, uint32_t k, uint64_t num_col
         // hybrid-encoded and decodes on access into a scratch buffer.
         compact_color_set_dict record_sets(num_colors);
         auto t_load = bucket_process_prof::clock::now();
-        load_bucket(path, k, kmer_info, record_sets);
+        load_bucket(path, k, kmer_info, record_sets, may_have_dittos);
         prof.ns_load.fetch_add(bucket_process_prof::since(t_load), std::memory_order_relaxed);
 
         auto t_resolve = bucket_process_prof::clock::now();
@@ -609,7 +719,7 @@ inline void process_buckets(bucket_writer const& writer, uint32_t k, uint64_t nu
                             uint32_t num_threads, Sink&& sink,
                             streaming_color_set_dict& global_dict, std::mutex& global_mu,
                             std::atomic<uint64_t>* done = nullptr, uint64_t mem_budget_bytes = 0,
-                            bool delete_consumed_buckets = false) {
+                            bool delete_consumed_buckets = false, bool may_have_dittos = false) {
     if (num_threads == 0) num_threads = 1;
     // global_dict is now internally sharded/thread-safe, so the caller's
     // global_mu is no longer used to guard the merge. Kept in the signature
@@ -677,7 +787,7 @@ inline void process_buckets(bucket_writer const& writer, uint32_t k, uint64_t nu
             compact_color_set_dict local_dict(num_colors);
             try {
                 detail::process_bucket(writer.bucket_path(b), k, num_colors, bucket_unitigs,
-                                       local_dict);
+                                       local_dict, may_have_dittos);
             } catch (std::exception& e) {
                 std::cerr << "error processing bucket " << b << ": " << e.what() << '\n';
             }

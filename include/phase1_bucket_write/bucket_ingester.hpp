@@ -370,20 +370,38 @@ struct logging_sink {
     }
 
     void append(uint32_t bucket, uint8_t flags, uint32_t color, uint8_t const* ptr, uint32_t len) {
-        out.append(bucket, flags, color, ptr, len);
+        uint64_t const h = out.append(bucket, flags, color, ptr, len);
         if (len > UINT16_MAX) return;  // unloggable (entry packs len in 16 bits);
                                        // replay chains simply break across it
-        uint64_t const b = (uint64_t)(ptr - m_bases);
-        auto const& ps = *m_pieces;
-        while (m_cursor + 1 < ps.size() and ps[m_cursor + 1].base_start <= b) ++m_cursor;
-        // Anchor is member-RELATIVE (= offset into the member buffer); members
-        // past 4 GiB stop logging rather than wrap.
-        uint64_t const rel = ps[m_cursor].buf_start + (b - ps[m_cursor].base_start);
-        if (rel > UINT32_MAX) return;
-        blob.entries.push_back(replay::entry{(uint32_t)rel, bucket, (uint16_t)len, flags});
+        uint64_t rel;
+        if (!rel_of(ptr, rel)) return;
+        blob.entries.push_back(replay::entry{h, (uint32_t)rel, bucket, (uint16_t)len, flags});
+    }
+
+    // Replay-commit emission: the super at `ptr` is byte-identical to the
+    // source entry `e` (same key, hence same key hash), so emit a DITTO --
+    // colors-plus-reference, never reading the bases -- and log it with the
+    // hash propagated, so this occurrence can serve later matches in turn.
+    void append_ditto(replay::entry const& e, uint32_t color, uint8_t const* ptr) {
+        out.append_ditto(e.bucket, e.flags, color, e.key_hash, e.base_len);
+        uint64_t rel;
+        if (!rel_of(ptr, rel)) return;
+        blob.entries.push_back(
+            replay::entry{e.key_hash, (uint32_t)rel, e.bucket, e.base_len, e.flags});
     }
 
 private:
+    // Member-relative anchor of the super starting at `ptr`; false when it
+    // does not fit in 32 bits (members past 4 GiB stop logging rather than
+    // wrap). The piece cursor only moves forward: emissions come in base
+    // order within a run.
+    bool rel_of(uint8_t const* ptr, uint64_t& rel) {
+        uint64_t const b = (uint64_t)(ptr - m_bases);
+        auto const& ps = *m_pieces;
+        while (m_cursor + 1 < ps.size() and ps[m_cursor + 1].base_start <= b) ++m_cursor;
+        rel = ps[m_cursor].buf_start + (b - ps[m_cursor].base_start);
+        return rel <= UINT32_MAX;
+    }
     uint8_t const* m_bases = nullptr;
     std::vector<base_piece> const* m_pieces = nullptr;
     size_t m_cursor = 0;  // monotone piece cursor
@@ -553,7 +571,7 @@ inline void replay_run(uint8_t const* bases, uint32_t L, uint32_t k, uint32_t m,
             }
             uint64_t bb = b0;
             for (auto const& e : grp) {
-                sink.append(e.bucket, e.flags, color, bases + bb, e.base_len);
+                sink.append_ditto(e, color, bases + bb);
                 bb += e.base_len - k;
             }
             uint32_t const cut2 = (uint32_t)(last_b + last_len - k);  // group's last k-mer
@@ -745,7 +763,7 @@ inline void ingest_archive_bucketed(std::string const& archive_path, uint32_t k,
                                     std::atomic<uint64_t>* done = nullptr,
                                     std::atomic<uint64_t>* done_bytes = nullptr,
                                     bool replay = true,
-                                    uint64_t replay_ram_bytes = 4ull << 30) {
+                                    uint64_t replay_ram_bytes = 6ull << 30) {
     if (num_threads == 0) num_threads = 1;
 
     std::unordered_map<std::string, uint32_t> color_of;

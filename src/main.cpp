@@ -58,15 +58,16 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
                " Smaller -> larger B but weaker dedup / bigger bucket files.",
                "--spill", false);
     parser.add("replay",
-               "Archive mode only: enable LZ-replay (reusing the zstd match structure to"
-               " skip re-scanning repeated regions). Output is identical either way. Off"
-               " by default: on SE-50K it did not beat plain scanning (the per-super"
-               " pack+hash+dedup work dominates and replay must redo it) and it adds the"
-               " replay-log RAM; kept for research.",
+               "Archive mode only: enable LZ-replay. Repeated regions (proven byte-"
+               " identical by the zstd match structure) skip the minimizer scan AND the"
+               " per-super pack/hash/dedup: each replayed super-k-mer is emitted as a"
+               " tiny ditto record referencing the earlier occurrence, resolved during"
+               " bucket-process. Output is identical either way. Costs the replay-log"
+               " RAM (see --replay-ram).",
                "--replay", false, true);
     parser.add("replay_ram_gb",
                "Archive mode only: RAM cap in GiB for the LZ-replay emission log (default"
-               " 4.0, which already covers the full 2 GiB zstd reference window at ~1.8 B"
+               " 6.0, which already covers the full 2 GiB zstd reference window at ~2.9 B"
                " of log per raw byte; lower it to trade replay coverage for RAM).",
                "--replay-ram", false);
     parser.add("verbose", "Verbose output.", "--verbose", false, true);

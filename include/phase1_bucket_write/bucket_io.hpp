@@ -236,12 +236,20 @@ private:
             // pay off on inputs this small (~50-200 B per record).
             // The key is [varint base_len][2-bit packed bases]; the on-disk
             // record stores the SAME packed bytes, so write them directly
-            // (no unpack/re-pack round-trip).
+            // (no unpack/re-pack round-trip). A DITTO key (LZ-replay) is
+            // [0x00][8-byte referenced-key hash] -- its varint base_len reads
+            // as 0, which no real super-k-mer has (len >= k), and it spills
+            // as a ditto record (see super_kmer.hpp).
             size_t p = 0;
             uint64_t base_len = varint_read((uint8_t const*)key.data(), key.size(), p);
-            write_super_kmer_packed(e.flags, e.colors.data(), num_colors,
-                                    (uint8_t const*)key.data() + p, (uint32_t)base_len,
-                                    m_batch_buf);
+            if (base_len == 0) {
+                write_ditto_record(e.flags, e.colors.data(), num_colors,
+                                   (uint8_t const*)key.data() + 1, m_batch_buf);
+            } else {
+                write_super_kmer_packed(e.flags, e.colors.data(), num_colors,
+                                        (uint8_t const*)key.data() + p, (uint32_t)base_len,
+                                        m_batch_buf);
+            }
         }
         if (m_batch_buf.empty()) {
             m_dedup.clear();
@@ -304,6 +312,16 @@ private:
         using is_transparent = void;
         using is_avalanching = void;
         size_t operator()(std::string_view sv) const noexcept {
+            // DITTO sentinel key [0x00][8-byte hash]: the embedded value IS the
+            // referenced key's wyhash (well distributed), so return it instead
+            // of hashing the sentinel bytes -- dittos then cost no hashing at
+            // all. No real key matches the pattern: its first byte is the
+            // varint of base_len >= k, never 0.
+            if (sv.size() == 9 and sv[0] == 0) {
+                uint64_t h;
+                std::memcpy(&h, sv.data() + 1, 8);
+                return (size_t)h;
+            }
             return ankerl::unordered_dense::hash<std::string_view>{}(sv);
         }
         size_t operator()(hashed_view const& h) const noexcept { return (size_t)h.hash; }
@@ -614,8 +632,10 @@ struct per_thread_bucket_buffers {
     // `sk_bases` is the super-k-mer's bases as 0-3 values, one per byte; `len` is
     // the base count. We build the dedup key here -- [varint len][2-bit packed
     // bases] -- so the bases live 4x smaller in RAM all the way to the spill.
-    void append(uint32_t b,  // bucket_index
-                uint8_t flags, uint32_t color, uint8_t const* sk_bases, uint32_t len) {
+    // Returns the key's wyhash, which the LZ-replay log records so a later
+    // byte-identical occurrence can be emitted as a ditto (append_ditto).
+    uint64_t append(uint32_t b,  // bucket_index
+                    uint8_t flags, uint32_t color, uint8_t const* sk_bases, uint32_t len) {
         auto& kbuf = keys[b];
         uint32_t off = (uint32_t)kbuf.size();
         varint_write(len, kbuf);         // length prefix (disambiguates packings)
@@ -631,6 +651,34 @@ struct per_thread_bucket_buffers {
         // super-k-mers (hence ~4x more pending_records, 24 B each) than the RAM
         // model budgets for -- which doubled bucket-write peak RSS at scale.
         // flush_bases is a base count, matching the model and the name.
+        bases[b] += len;
+        if (bases[b] >= sink->flush_bases()) {
+            sink->flush(b, recs[b], kbuf);
+            bases[b] = 0;
+        }
+        return h;
+    }
+
+    // Append a DITTO: a replayed super-k-mer whose bases are byte-identical to
+    // an earlier occurrence, identified by that occurrence's key hash
+    // (returned by append). The pending key is the 9-byte sentinel
+    // [0x00][hash], so the record rides the SAME hashmap/spill machinery --
+    // same-hash dittos compact into one entry with a color union -- and spills
+    // as a ditto record that the bucket walker resolves back to the full
+    // record. No packing, no base hashing, and the bases are never read.
+    // `len` is the base count the ditto represents (flush-cadence accounting
+    // only, so replay keeps the same batch sizes as scanning).
+    void append_ditto(uint32_t b, uint8_t flags, uint32_t color, uint64_t key_hash, uint32_t len) {
+        auto& kbuf = keys[b];
+        uint32_t off = (uint32_t)kbuf.size();
+        kbuf.push_back(0x00);  // ditto sentinel: no real key starts with varint 0
+        uint8_t h8[8];
+        std::memcpy(h8, &key_hash, 8);
+        kbuf.insert(kbuf.end(), h8, h8 + 8);
+        // string_hash special-cases the sentinel to return the embedded
+        // key_hash, so passing key_hash here matches what ankerl computes
+        // when it re-hashes the stored key -- and no hash is ever computed.
+        recs[b].push_back({key_hash, color, off, 9, (uint8_t)(flags & 0xfu)});
         bases[b] += len;
         if (bases[b] >= sink->flush_bases()) {
             sink->flush(b, recs[b], kbuf);
@@ -705,14 +753,22 @@ struct bucket_reader  //
     }
 
     // Iterate records in order. Returns false when no more records remain.
-    bool next(uint8_t& flags, std::vector<uint32_t>& colors, std::vector<uint8_t>& bases) {
+    // A DITTO record (replayed archives only) yields EMPTY bases and sets
+    // *key_hash; see super_kmer.hpp.
+    bool next(uint8_t& flags, std::vector<uint32_t>& colors, std::vector<uint8_t>& bases,
+              uint64_t* key_hash = nullptr) {
         if (m_pos >= m_buf.size()) return false;
-        size_t consumed =
-            read_super_kmer(m_buf.data() + m_pos, m_buf.size() - m_pos, flags, colors, bases);
+        size_t consumed = read_super_kmer(m_buf.data() + m_pos, m_buf.size() - m_pos, flags,
+                                          colors, bases, key_hash);
         if (consumed == 0) return false;
         m_pos += consumed;
         return true;
     }
+
+    // Raw decompressed record stream, for the walker's ditto-resolution pass
+    // (pointers into it stay valid for this reader's lifetime).
+    uint8_t const* data() const { return m_buf.data(); }
+    size_t size() const { return m_buf.size(); }
 
 private:
     std::vector<uint8_t> m_buf;

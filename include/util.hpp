@@ -41,17 +41,18 @@ struct build_config {
     // logged super-k-mer decomposition of repeated regions instead of
     // re-scanning them (see replay_log.hpp). Identical output either way.
     // Off by default: on SE-50K (48 threads) 76% of k-mers replayed yet
-    // bucket-write compute barely moved (321 s -> 298 s) because the
-    // per-super pack+hash+dedup work, which replay must redo, costs about
-    // as much as the minimizer scan it skips; the log also adds RAM.
-    // --replay turns it on (research / archives with higher redundancy).
+    // bucket-write compute barely moved (321 s -> 298 s) when replay still
+    // re-packed/re-hashed/re-deduped every replayed super. Replay now emits
+    // DITTO records instead (colors-plus-reference; see
+    // per_thread_bucket_buffers::append_ditto), which skip that work
+    // entirely; --replay turns it on.
     bool archive_replay = false;
     // RAM cap for the replay emission-log registry. Directly bounds the
-    // replay RAM add-on; at ~1.8 B of log per raw byte the default 4 GiB
-    // covers the full 2 GiB that zstd --long=31 can reference back (~3.6 GiB
+    // replay RAM add-on; at ~2.9 B of log per raw byte the default 6 GiB
+    // covers the full 2 GiB that zstd --long=31 can reference back (~5.8 GiB
     // of log), so nothing a match can point at is ever evicted. Sources older
     // than the cap affords fall back to scanning. CLI: --replay-ram <GiB>.
-    uint64_t replay_ram_bytes = 4ull << 30;
+    uint64_t replay_ram_bytes = 6ull << 30;
     std::string out_basename;  // produces <basename>.fa and <basename>.colors
     uint32_t k = 31;
     uint32_t num_threads = 1;
