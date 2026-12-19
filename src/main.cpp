@@ -57,11 +57,13 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
                "Compactor dedup window in bytes before a disk frame (default 65536)."
                " Smaller -> larger B but weaker dedup / bigger bucket files.",
                "--spill", false);
-    parser.add("no_replay",
-               "Archive mode only: disable LZ-replay (reusing the zstd match structure to"
-               " skip re-scanning repeated regions). Output is identical either way; this"
-               " is a control/debugging switch.",
-               "--no-replay", false, true);
+    parser.add("replay",
+               "Archive mode only: enable LZ-replay (reusing the zstd match structure to"
+               " skip re-scanning repeated regions). Output is identical either way. Off"
+               " by default: on SE-50K it did not beat plain scanning (the per-super"
+               " pack+hash+dedup work dominates and replay must redo it) and it adds the"
+               " replay-log RAM; kept for research.",
+               "--replay", false, true);
     parser.add("replay_ram_gb",
                "Archive mode only: RAM cap in GiB for the LZ-replay emission log (default"
                " 4.0, which already covers the full 2 GiB zstd reference window at ~1.8 B"
@@ -93,7 +95,7 @@ bool parse_args(int argc, char** argv, cdbg::build_config& cfg) {
     if (parser.parsed("beta")) cfg.beta = parser.get<double>("beta");
     if (parser.parsed("flush_bases")) cfg.flush_bases = parser.get<uint64_t>("flush_bases");
     if (parser.parsed("spill_bytes")) cfg.spill_bytes = parser.get<uint64_t>("spill_bytes");
-    if (parser.parsed("no_replay")) cfg.archive_replay = !parser.get<bool>("no_replay");
+    if (parser.parsed("replay")) cfg.archive_replay = parser.get<bool>("replay");
     if (parser.parsed("replay_ram_gb")) {
         cfg.replay_ram_bytes =
             (uint64_t)(parser.get<double>("replay_ram_gb") * 1024.0 * 1024.0 * 1024.0);

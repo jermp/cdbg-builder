@@ -39,9 +39,13 @@ struct build_config {
     std::string archive_filename;
     // LZ-replay for archive input: reuse the zstd match structure to copy the
     // logged super-k-mer decomposition of repeated regions instead of
-    // re-scanning them (see replay_log.hpp). Identical output either way;
-    // --no-replay turns it off (control / debugging).
-    bool archive_replay = true;
+    // re-scanning them (see replay_log.hpp). Identical output either way.
+    // Off by default: on SE-50K (48 threads) 76% of k-mers replayed yet
+    // bucket-write compute barely moved (321 s -> 298 s) because the
+    // per-super pack+hash+dedup work, which replay must redo, costs about
+    // as much as the minimizer scan it skips; the log also adds RAM.
+    // --replay turns it on (research / archives with higher redundancy).
+    bool archive_replay = false;
     // RAM cap for the replay emission-log registry. Directly bounds the
     // replay RAM add-on; at ~1.8 B of log per raw byte the default 4 GiB
     // covers the full 2 GiB that zstd --long=31 can reference back (~3.6 GiB
