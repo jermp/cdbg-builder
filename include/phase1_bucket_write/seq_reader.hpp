@@ -42,7 +42,7 @@ KSEQ_INIT(gzFile, gzread)
 namespace cdbg {
 
 struct seq_reader {
-    explicit seq_reader(std::string const& path) {
+    explicit seq_reader(std::string const& path) : m_path(path) {
         m_file = gzopen(path.c_str(), "rb");
         if (!m_file) {
             throw std::runtime_error("could not open input file: " + path);
@@ -65,13 +65,37 @@ struct seq_reader {
     // Pointer is owned by the reader and invalidated by the next call.
     bool next(char const*& out_seq, size_t& out_len) {
         int r = kseq_read(m_kseq);
-        if (r < 0) return false;
+        if (r < 0) {
+            // kseq reports stream ERRORS the same way as clean EOF (any
+            // negative return), so a truncated or corrupt .gz would silently
+            // read as a short/empty genome and the build would produce a
+            // wrong graph with no diagnostic (observed: a bad gz corpus
+            // "built" in seconds with tiny, wrong output).
+            if (r < -1) throw std::runtime_error("malformed FASTQ record in: " + m_path);
+            // kseq stops at the RAW end of file, which is one gzread short of
+            // where zlib notices a truncated gzip stream (zlib returns the
+            // bytes it could decode, and only the NEXT call fails) -- so at
+            // this point no zlib error is set yet, and gzeof() is true for a
+            // truncated file too (it tracks the raw file end). Probe one more
+            // byte to force zlib to validate the stream tail: a clean end
+            // returns 0; a truncated or corrupt stream returns -1 or sets an
+            // error.
+            char tmp;
+            int n = gzread(m_file, &tmp, 1);
+            int errnum = 0;
+            gzerror(m_file, &errnum);
+            if (n != 0 or (errnum != Z_OK and errnum != Z_STREAM_END)) {
+                throw std::runtime_error("truncated or corrupt input file: " + m_path);
+            }
+            return false;
+        }
         out_seq = m_kseq->seq.s;
         out_len = m_kseq->seq.l;
         return true;
     }
 
 private:
+    std::string m_path;
     gzFile m_file = nullptr;
     kseq_t* m_kseq = nullptr;
 };

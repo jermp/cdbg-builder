@@ -263,6 +263,17 @@ inline void ingest_bucketed(std::vector<std::string> const& files, uint32_t k, u
     std::vector<std::thread> workers;
     workers.reserve(num_threads);
 
+    // A file that cannot be ingested (missing, unreadable, truncated/corrupt
+    // gzip) MUST fail the build: its genome would otherwise just be absent
+    // from the graph -- every k-mer set, color set and the output metadata
+    // silently wrong. (Observed: a bad 50K-file corpus "built" in 2.8 s with
+    // tiny output and 50K stderr lines nobody read.) Workers log every bad
+    // file and keep draining the queue (so ALL bad files get listed in one
+    // run), then the driver throws.
+    std::atomic<uint64_t> failed{0};
+    std::mutex err_mu;
+    std::string first_err;
+
     auto run = [&]() {
         per_thread_bucket_buffers bufs(writer);
         for (;;) {
@@ -272,6 +283,9 @@ inline void ingest_bucketed(std::vector<std::string> const& files, uint32_t k, u
                 detail::ingest_file_bucketed(files[i], k, m, num_buckets, (uint32_t)i, bufs);
             } catch (std::exception& e) {
                 std::cerr << "error ingesting " << files[i] << ": " << e.what() << '\n';
+                failed.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (first_err.empty()) first_err = files[i] + ": " + e.what();
             }
             if (done) done->fetch_add(1, std::memory_order_relaxed);
             // Advance the byte-based progress by this file's on-disk size, so
@@ -285,6 +299,11 @@ inline void ingest_bucketed(std::vector<std::string> const& files, uint32_t k, u
 
     for (uint32_t t = 0; t < num_threads; ++t) workers.emplace_back(run);
     for (auto& w : workers) w.join();
+
+    if (failed.load() != 0) {
+        throw std::runtime_error("failed to ingest " + std::to_string(failed.load()) +
+                                 " input file(s); first error: " + first_err);
+    }
 }
 
 #ifdef CDBG_WITH_ZSTD
